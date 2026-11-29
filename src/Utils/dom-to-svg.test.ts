@@ -217,10 +217,16 @@ describe('domToSVGResult — block containment', () => {
   })
 
   it('lifts only the blocks that make up the band when maxHeight is given', () => {
+    const blocks = Array.from(root.querySelectorAll<HTMLElement>('.blk'))
+    blocks[0].style.setProperty('content-visibility', 'auto', 'important')
+    blocks[2].style.contentVisibility = 'hidden'
     const lifted = liftedDuringExport({ maxHeight: 500 })
     // 300px per block: two blocks reach 500px, the rest stay skipped.
     expect(lifted.slice(0, 2)).toEqual([true, true])
     expect(lifted.slice(2).every((x) => x === false)).toBe(true)
+    expect(blocks[0].style.contentVisibility).toBe('auto')
+    expect(blocks[0].style.getPropertyPriority('content-visibility')).toBe('important')
+    expect(blocks[2].style.contentVisibility).toBe('hidden')
   })
 
   it('does nothing for a document that is not marked', () => {

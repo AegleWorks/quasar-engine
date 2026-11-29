@@ -43,6 +43,8 @@
  * the root it is handed is not that one. See `IncrementalParser.reparse`.
  */
 
+import type { SourceReader } from '../Source/EditedText'
+
 /** Pieces are re-cut to this size when an edit grows one past `MAX_PIECE`. */
 const TARGET_PIECE = 4096
 /** A piece may grow to this before it is split. */
@@ -90,7 +92,7 @@ export class BracketDepthIndex {
   }
 
   /** Describe `source` from scratch. O(n) — one scan, the same the query used to be. */
-  rebuild(source: string): void {
+  rebuild(source: SourceReader): void {
     this.lengths.length = 0
     this.sums.length = 0
     this.dips.length = 0
@@ -154,7 +156,7 @@ export class BracketDepthIndex {
    * ends up as several normal pieces, not one giant one that every later
    * query near it would have to scan.
    */
-  applyChange(newSource: string, start: number, endOld: number, insertedLength: number): void {
+  applyChange(newSource: SourceReader, start: number, endOld: number, insertedLength: number): void {
     const delta = insertedLength - (endOld - start)
     const oldLength = this._length
     if (endOld > oldLength || start > endOld || newSource.length !== oldLength + delta) {
@@ -215,7 +217,7 @@ export class BracketDepthIndex {
    * `[0, end)` would return. `end === 0` is depth 0; `end > length` is
    * clamped to the text.
    */
-  depthAt(source: string, end: number): number {
+  depthAt(source: SourceReader, end: number): number {
     if (end > this._length) end = this._length
     if (this.superDirtyFrom !== Number.POSITIVE_INFINITY) this.syncSupers()
     const lengths = this.lengths
@@ -243,6 +245,11 @@ export class BracketDepthIndex {
     }
     // The tail of the piece `end` falls in: scan it.
     this.lastScanned = end - pos
+    if (typeof source !== 'string') {
+      source = source.slice(pos, end)
+      pos = 0
+      end = source.length
+    }
     for (let k = pos; k < end; k++) {
       const c = source.charCodeAt(k)
       if (c === 91 /* [ */) depth++
@@ -262,7 +269,7 @@ export class BracketDepthIndex {
    * of the pieces after it: a piece whose running sum starts at `r` dips to
    * exactly `r + dip`.
    */
-  suffixMin(source: string, from: number): number {
+  suffixMin(source: SourceReader, from: number): number {
     if (this.superDirtyFrom !== Number.POSITIVE_INFINITY) this.syncSupers()
     const lengths = this.lengths
     let pos = 0
@@ -276,7 +283,12 @@ export class BracketDepthIndex {
     while (i < lengths.length && pos + lengths[i] <= from) pos += lengths[i++]
     let run = 0
     let min = 0
-    const pieceEnd = i < lengths.length ? pos + lengths[i] : pos
+    let pieceEnd = i < lengths.length ? pos + lengths[i] : pos
+    if (typeof source !== 'string') {
+      source = source.slice(from, pieceEnd)
+      from = 0
+      pieceEnd = source.length
+    }
     for (let k = from; k < pieceEnd; k++) {
       const c = source.charCodeAt(k)
       if (c === 91 /* [ */) run++
@@ -297,7 +309,12 @@ export class BracketDepthIndex {
   }
 
   /** Summarise `[from, to)` of `source` and append it as a piece. */
-  private pushPiece(source: string, from: number, to: number): void {
+  private pushPiece(source: SourceReader, from: number, to: number): void {
+    if (typeof source !== 'string') {
+      source = source.slice(from, to)
+      from = 0
+      to = source.length
+    }
     let sum = 0
     let dip = 0
     for (let k = from; k < to; k++) {
@@ -317,7 +334,7 @@ export class BracketDepthIndex {
    * Replace `count` pieces at `index` with the summaries of `[from, to)` of
    * `source`, cut into pieces of at most `MAX_PIECE`.
    */
-  private spliceSummaries(index: number, count: number, source: string, from: number, to: number): void {
+  private spliceSummaries(index: number, count: number, source: SourceReader, from: number, to: number): void {
     const savedLengths = this.lengths
     const savedSums = this.sums
     const savedDips = this.dips

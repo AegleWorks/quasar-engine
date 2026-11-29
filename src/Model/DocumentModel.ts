@@ -32,7 +32,9 @@ import {
   type SourceSpan,
 } from '../Incremental/IncrementalParser'
 import { ChangeTracker } from '../Incremental/ChangeTracker'
+import { recordBlockSplice } from '../Incremental/BlockSplice'
 import { commonPrefixSuffix } from '../Utils/textDiff'
+import { EditedText, type SourceReader } from '../Source/EditedText'
 import type { TextChange, TextChangeRange } from '../Incremental/ChangeTracker'
 import { SemanticAnalyzer } from '../Semantic/SemanticAnalyzer'
 import type { AnalyzeResult, Validator } from '../Semantic/SemanticAnalyzer'
@@ -142,7 +144,9 @@ function unionSpans(a: SourceSpan | null, b: SourceSpan): SourceSpan {
 
 export class DocumentModel {
   // ── Core State ──
-  private _source: string
+  private sourceValue: SourceReader = ''
+  private get _source(): string { return this.sourceValue.toString() }
+  private set _source(source: string) { this.sourceValue = source }
   /** Lazy line index for `_source`; see {@link sourceText}. */
   private _sourceText: SourceText | null = null
   private _language: string
@@ -557,10 +561,15 @@ export class DocumentModel {
     // What the edit removes — the parser rebuilds the old window's brackets
     // from it (`IncrementalParser.unmatchedStayUnmatched`). Usually a few
     // characters; a slice of a flat string, so no copy of the document.
-    const removedText = this._source.slice(change.start, change.end)
-    const concatenated = change.start + change.text.length + (this._source.length - change.end)
+    const reader = this.sourceValue
+    const validRange = Number.isInteger(change.start) && Number.isInteger(change.end) &&
+      change.start >= 0 && change.end >= change.start && change.end <= reader.length
+    const removedText = (validRange ? reader : this._source).slice(change.start, change.end)
+    const concatenated = change.start + change.text.length + (reader.length - change.end)
     if (resultingSource !== undefined && resultingSource.length === concatenated) {
       this._source = resultingSource
+    } else if (validRange && this._options.incremental && reader.length >= 8192) {
+      this.sourceValue = EditedText.replace(reader, change.start, change.end, change.text)
     } else {
       const before = this._source.slice(0, change.start)
       const after = this._source.slice(change.end)
@@ -587,10 +596,11 @@ export class DocumentModel {
           this._redRoot,
           this._greenRoot,
           change,
-          this._source,
+          this.sourceValue,
           (text: string, opts?: ReparseParseOptions) => this.parseToGreen(text, opts),
           buildRed,
           removedText,
+          this.tagRegistry.version,
         )
         // `reparse` always returns a result now: when it cannot splice safely
         // it does the full rebuild itself rather than handing back a null the
@@ -600,6 +610,9 @@ export class DocumentModel {
         this.lastReparseIsolation = result.isolation ?? null
         this.lastReparseTimings = result.timings
         this.lastReparseWindow = result.window
+        if (reuse.adopted > 0 && result.blockSplice) {
+          recordBlockSplice(result.red, this._greenRoot, result.blockSplice)
+        }
         this._greenRoot = result.green
         this._redRoot = result.red
         // Identity across the edit, by whichever mechanism applies.

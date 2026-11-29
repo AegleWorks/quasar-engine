@@ -35,6 +35,7 @@
  */
 
 import type { RedNode } from './RedNode'
+import type { GreenNode } from './GreenNode'
 import type { NodeId } from '../Types/core'
 
 export interface PreserveIdsStats {
@@ -71,7 +72,7 @@ function preserve(oldNode: RedNode, newNode: RedNode, stats: PreserveIdsStats): 
   // Tier 2: same hash across a full reparse. Verify before trusting it —
   // a false adoption would be harmless for correctness (the morpher compares
   // content, not ids) but would pair ids across genuinely different nodes.
-  if (oldNode.green._hash === newNode.green._hash && verifyAndAdopt(oldNode, newNode, stats)) {
+  if (sameStructuralHash(oldNode.green, newNode.green) && verifyAndAdopt(oldNode, newNode, stats)) {
     return
   }
 
@@ -121,10 +122,18 @@ function preserve(oldNode: RedNode, newNode: RedNode, stats: PreserveIdsStats): 
  * enough for the one changed child in the middle, which `preserve` handles.
  */
 function matchable(oldNode: RedNode, newNode: RedNode): boolean {
-  return (
-    oldNode.green === newNode.green ||
-    oldNode.green._hash === newNode.green._hash
-  )
+  return oldNode.green === newNode.green || sameStructuralHash(oldNode.green, newNode.green)
+}
+
+/** Reject different shapes before a cold hash walks both subtrees. */
+function sameStructuralHash(a: GreenNode, b: GreenNode): boolean {
+  return a.width === b.width &&
+    a.kind === b.kind &&
+    a.childCount === b.childCount &&
+    a.leadingWidth === b.leadingWidth &&
+    a.trailingWidth === b.trailingWidth &&
+    a.text === b.text &&
+    a._hash === b._hash
 }
 
 /**

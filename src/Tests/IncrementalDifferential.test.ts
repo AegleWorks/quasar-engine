@@ -55,6 +55,22 @@ function mulberry32(seed: number): () => number {
 }
 
 describe('incremental parser — differential fuzz against full parses', () => {
+  it('handles offset edits across retained source pieces with the same UTF-16 tree as a full parse', () => {
+    const initial = 'Before 😀 [b]bold[/b] after.\n\n'.repeat(330)
+    let source = initial
+    const model = new BBCodeDocumentModel({ source, autoAnalyze: false })
+    for (let i = 0; i < 36; i++) {
+      const start = (i * 337) % (source.length - 4)
+      const end = start + i % 4
+      const text = i % 5 === 0 ? '😀[b]' : 'x'
+      model.applyChange({ start, end, text })
+      source = source.slice(0, start) + text + source.slice(end)
+    }
+    expect(model.source).toBe(source)
+    const fresh = new BBCodeDocumentModel({ source, incremental: false, autoAnalyze: false })
+    expect(dump(model.redRoot!)).toBe(dump(fresh.redRoot!))
+  })
+
   it.each(['miliastry', 'osu'] as const)('every patched tree is the full parse (%s)', (dialect) => {
     let incremental = 0
     let edits = 0

@@ -25,6 +25,9 @@ import { RenderTree, engineHTML } from '../RenderPipeline/RenderTree'
 import { STYLE_PROP_WHITELIST, stripStyleValue, isDangerousStyleValue } from '../Utils/safeStyle'
 
 import { isBlockKind, type BBCodeDialect } from '../BBCode/BBCodeToGreenNode'
+import type { BlockSplice } from '../Incremental/BlockSplice'
+import type { GreenNode } from '../Syntax/GreenNode'
+import { isParsedRoot, isPlainDocument } from '../Syntax/PlainBlocks'
 import { OsuSemanticModel } from '../Semantic/osu/OsuSemanticModel'
 import { CODE_LEAF_PREFIX, editableCodeEdges, SWALLOWED_NEWLINE_ATTR, TERMINAL_LINE_ATTR, TEXT_LEAF_ATTR, TITLE_LEAF_PREFIX } from './domMarkers'
 import { isTerminalNewline } from './terminalLine'
@@ -698,7 +701,7 @@ export class HTMLRenderer extends Visitor<string> {
    */
   private maxColsStack: number[] = []
 
-  render(root: RedNode): string {
+  private beginRender(root: RedNode): void {
     this.maxColsStack.length = 0
     this.youtubeEmbeds = 0
     this.cutOpens.length = 0
@@ -708,14 +711,79 @@ export class HTMLRenderer extends Visitor<string> {
     this.osuLinkContext = ''
     this.osuLinkForward = ''
     this.osuLinkSwallow = ''
-    const snapshot = root.root.green
+    const document = root.root
+    const snapshot = document.green
+    const literal = isParsedRoot(document) && isPlainDocument(snapshot)
     let semantic = this.semanticBySnapshot.get(snapshot)
-    if (semantic === undefined) {
-      semantic = new OsuSemanticModel(this.options.dialect)
+    if (semantic === undefined || semantic.literalDocument !== literal) {
+      semantic = new OsuSemanticModel(this.options.dialect, literal)
       this.semanticBySnapshot.set(snapshot, semantic)
     }
     this.semantic = semantic
+  }
+
+  render(root: RedNode): string {
+    this.beginRender(root)
     return this.renderNode(root)
+  }
+
+  /** Whether text and line breaks in a plain document render in isolation. */
+  supportsPlainBlockSplices(): boolean {
+    return this.constructor === HTMLRenderer && this.render === HTMLRenderer.prototype.render &&
+      !this.isOsu() && !this.options.terminalLines &&
+      !this.collapseBlankRuns && !this.options.mentionResolver &&
+      !this.options.timestampResolver
+  }
+
+  supportsEditableRunPatches(): boolean {
+    return this.constructor === HTMLRenderer && this.render === HTMLRenderer.prototype.render &&
+      this.options.textLeafIds === true && !this.isOsu()
+  }
+
+  /** Re-render the literal lines between two unchanged breaks in an alignment block. */
+  renderEditedLines(
+    node: RedNode, oldNode: GreenNode, previous: string, oldId: string, edit: NonNullable<BlockSplice['children']>,
+  ): { html: string; before: string; after: string } | null {
+    if (!this.supportsPlainBlockSplices() || !this.supportsEditableRunPatches() || !this.options.lineHandles ||
+      (this.options.idMode ?? HTMLRenderer.idMode) === 'none' ||
+      (node.kind !== 'center' && node.kind !== 'left' && node.kind !== 'right')) return null
+
+    // Extend to complete lines, bounding the work and preserving both seams.
+    let { from, newTo: to } = edit
+    const min = Math.max(1, from - 16)
+    const max = Math.min(node.childCount - 1, to + 16)
+    while (from > min && node.green.childAt(from - 1)?.kind !== 'spacing') from--
+    while (to < max && node.green.childAt(to)?.kind !== 'spacing') to++
+    if (from >= to || to - from > 32 || node.green.childAt(from - 1)?.kind !== 'spacing' ||
+      node.green.childAt(to)?.kind !== 'spacing') return null
+
+    // Visible text ends any run of swallowed newlines on both sides of the
+    // edit. A real or escaped tag can affect newlines beyond that line.
+    const isLiteral = (child: GreenNode) => child.kind === 'text' && /\S/.test(child.text) && !child.text.includes('[')
+    const isLiteralLine = (child: GreenNode) => child.kind === 'spacing' || isLiteral(child)
+    const oldTo = to + edit.oldTo - edit.newTo
+    if (oldTo <= from || oldTo - from > 32 || oldNode.childAt(from - 1)?.kind !== 'spacing' ||
+      oldNode.childAt(oldTo)?.kind !== 'spacing' || !isLiteral(oldNode.childAt(from)!) ||
+      !isLiteral(oldNode.childAt(oldTo - 1)!)) return null
+    for (let i = from; i < oldTo; i++) if (!isLiteralLine(oldNode.childAt(i)!)) return null
+    const children = node.sliceChildren(from, to)
+    if (!isLiteral(children[0].green) || !isLiteral(children[children.length - 1].green) ||
+      children.some(child => !isLiteralLine(child.green))) return null
+    const left = `<br${this.idAttr(node.childAt(from - 1)!)}>`
+    const right = `<br${this.idAttr(node.childAt(to)!)}>`
+    const opening = `<div data-node-id="${oldId}" style="text-align:${node.kind};">`
+    if (!previous.startsWith(opening)) return null
+    const start = previous.indexOf(left, opening.length)
+    if (start < 0) return null
+    const bodyStart = start + left.length
+    const end = previous.indexOf(right, bodyStart)
+    if (end < 0 || end - bodyStart > 32 * 1024) return null
+
+    this.beginRender(node)
+    const after = this.renderLines(node, children)
+    const html = `<div${this.idAttr(node)} style="text-align:${node.kind};">` +
+      previous.slice(opening.length, bodyStart) + after + previous.slice(end)
+    return { html, before: previous.slice(bodyStart, end), after }
   }
 
   /**
@@ -817,7 +885,7 @@ export class HTMLRenderer extends Visitor<string> {
       } else {
         // La otra mitad de la vecindad (ver `osuLinkForward`): la cola que el
         // texto de osu! ve DETRÁS de esta hoja. Se calcula una vez por padre.
-        if (child.kind === 'text' && child.children.length === 0 && this.linkifiesOsuUrls) {
+        if (this.linkifiesOsuUrls && child.kind === 'text' && child.childCount === 0) {
           forwards ??= HTMLRenderer.osuForwardContexts(children)
           this.osuLinkForward = forwards[i]
         } else {
@@ -849,8 +917,7 @@ export class HTMLRenderer extends Visitor<string> {
    * highlight, and osu!'s edge trimming (`trimOsuEdges`) matches spaces and a
    * newline as one run at a box's edge — wrapping the spaces would split it.
    */
-  private renderLines(node: RedNode): string {
-    const children = node.children
+  private renderLines(node: RedNode, children: readonly RedNode[] = node.children): string {
     this.osuLinkContext = ''
     // El plan se calcula una vez para toda la lista: sus índices son globales a
     // los hijos, no a la línea, y un target nunca cruza un bloque.
@@ -881,12 +948,13 @@ export class HTMLRenderer extends Visitor<string> {
    * así que pasa por ahí antes de pintarse.
    */
   private renderNode(node: RedNode): string {
+    if (!this.isOsu()) return this.renderNodeInner(node)
     // La vecindad de un enlace es la del TEXTO PLANO: `BBCodeForDB::parseLinks`
     // corre al guardar sobre el texto entero con sus tags y sus saltos dentro,
     // así que cada nodo deja tras de sí lo que su parte aporta a esa cadena —
     // la cola de una hoja de texto, o el salto de un `spacing`. El contexto se
     // le pasa a la hoja siguiente para que su URL vea lo mismo que vio osu!.
-    const leaf = node.children.length === 0 && node.kind === 'text'
+    const leaf = node.kind === 'text' && node.childCount === 0
     const context = leaf ? this.osuLinkContext : ''
     // La vecindad también mira hacia delante: el target de una URL corre por el
     // texto de osu! hasta un espacio, y ese texto puede continuar en las hojas

@@ -59,6 +59,26 @@ describe('patchBlocksInto — equivalence', () => {
 })
 
 describe('patchBlocksInto — incremental', () => {
+  it('updates a plain paragraph in place and reconciles text split by the host', () => {
+    const model = new BBCodeDocumentModel({ source: 'first\n\nplain paragraph' })
+    const el = patchDOM(model)
+    const paragraph = el.lastElementChild!
+    const text = paragraph.firstChild as Text
+
+    model.applyTextUpdate('first\n\nplain paragraph 🛰')
+    patchBlocksInto(el, model.redRoot!, { renderer })
+    expect(el.lastElementChild).toBe(paragraph)
+    expect(paragraph.firstChild).toBe(text)
+    expect(el.innerHTML).toBe(morphDOM(model).innerHTML)
+
+    text.splitText(5)
+    model.applyTextUpdate('first\n\nnew plain paragraph')
+    patchBlocksInto(el, model.redRoot!, { renderer })
+    expect(el.lastElementChild).toBe(paragraph)
+    expect(paragraph.childNodes).toHaveLength(1)
+    expect(el.innerHTML).toBe(morphDOM(model).innerHTML)
+  })
+
   it('editar texto dentro de un bloque solo parchea ese bloque (mode=blocks, patched≥1)', () => {
     const model = new BBCodeDocumentModel({ source: 'primer parrafo\n\nsegundo parrafo' })
     const el = document.createElement('div')

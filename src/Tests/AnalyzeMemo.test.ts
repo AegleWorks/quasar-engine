@@ -67,6 +67,24 @@ describe('analyze() memo', () => {
     expect(after.diagnostics.items.some(d => d.code === 'deprecated-tag')).toBe(true)
   })
 
+  it('finds new diagnostics inside a wide tree and moves their dependencies across later edits', () => {
+    const filler = 'A plain paragraph.\n\n'.repeat(300)
+    const model = new BBCodeDocumentModel({ source: filler + 'Tail' })
+    expect(model.diagnostics!.items).toHaveLength(0)
+    const at = filler.length / 2
+    const tagged = '[mystery]text[/mystery]\n\n'
+    model.applyChange({ start: at, end: at, text: tagged })
+    expect(model.analyze().scope).toBe('window')
+    expect(codes(model)).toContain(`unknown-tag@${at}`)
+    model.applyChange({ start: 3, end: 3, text: 'long ' })
+    expect(model.analyze().scope).toBe('window')
+    expect(codes(model)).toContain(`unknown-tag@${at + 5}`)
+    const rebuilt = new BBCodeDocumentModel({ source: model.source })
+    expect(model.diagnostics!.items).toEqual(rebuilt.diagnostics!.items.map((d, i) => ({
+      ...d, nodeId: model.diagnostics!.items[i].nodeId,
+    })))
+  })
+
   it('a rebuild invalidates it even when the text is identical', () => {
     const model = new BBCodeDocumentModel({ source: DOC, autoAnalyze: false })
     const first = model.analyze()

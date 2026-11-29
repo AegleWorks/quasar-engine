@@ -2,7 +2,8 @@ import { describe, it, expect } from 'vitest'
 import { BBCodeDocumentModel } from '../../BBCode/BBCodeDocumentModel'
 import { GreenNode } from '../../Syntax/GreenNode'
 import { checkPartition } from '../../Syntax/partition'
-import { IncrementalParser } from '../IncrementalParser'
+import { IncrementalParser, type ReparseParseOptions } from '../IncrementalParser'
+import { PendingOffsets } from '../PendingOffsets'
 
 /**
  * The contract of an incremental reparse is not "it is fast" — it is "you
@@ -61,6 +62,56 @@ function expectMatchesRebuild(source: string, edits: string[]): BBCodeDocumentMo
 }
 
 describe('IncrementalParser', () => {
+  it('resumes a large paste from the exact root state and reuses the suffix when it converges', () => {
+    class MeasuredModel extends BBCodeDocumentModel {
+      restarted = false
+      protected parseToGreen(source: string, options?: ReparseParseOptions): GreenNode {
+        if (options?.checkpoint) this.restarted = true
+        return super.parseToGreen(source, options)
+      }
+    }
+    let prefix = '[b][i]crossed[/b]\n\n' + 'first paragraph\n\n'.repeat(400)
+    const suffix = 'last paragraph\n\n'.repeat(400) + '[/i]'
+    const model = new MeasuredModel({ source: prefix + suffix, autoAnalyze: false })
+    const lastId = model.redRoot!.childAt(model.redRoot!.childCount - 1)!.id
+    model.applyChange({ start: 301, end: 301, text: 'Z' })
+    prefix = prefix.slice(0, 301) + 'Z' + prefix.slice(301)
+    const paste = '[quote]new block[/quote]\n\n'.repeat(60)
+    const after = prefix + paste + suffix
+    model.applyChange({ start: prefix.length, end: prefix.length, text: paste })
+
+    expect(model.restarted).toBe(true)
+    expect(model.lastReparsePath).toBe('incremental')
+    expect(model.redRoot!.childAt(model.redRoot!.childCount - 1)!.id).toBe(lastId)
+    expect(firstDiff(model.greenRoot!, new BBCodeDocumentModel({ source: after, autoAnalyze: false }).greenRoot!)).toBeNull()
+
+    // This time the inserted closer spends the pending italic name. A cached
+    // suffix would wrongly discard its own closer instead of showing it.
+    const consuming = '[/i]' + paste
+    const changedState = prefix + consuming + suffix
+    model.applyChange({ start: prefix.length, end: prefix.length + paste.length, text: consuming })
+    expect(firstDiff(model.greenRoot!, new BBCodeDocumentModel({ source: changedState, autoAnalyze: false }).greenRoot!)).toBeNull()
+  })
+
+  it('keeps pending tag offsets ordered through repeated splits and compaction', () => {
+    const offsets = Array.from({ length: 128 }, (_, i) => i * 4)
+    const initial = PendingOffsets.fromOffsets(new Map([['b', offsets]]))
+    let pending = initial
+    let expected = offsets
+    for (let i = 0; i < 64; i++) {
+      const start = i * 5
+      const end = start + 1
+      const inserted = [start, start + 1]
+      pending = pending.replace(start, end, 1, new Map([['b', inserted]]))
+      expected = expected.filter(offset => offset < start)
+        .concat(inserted, expected.filter(offset => offset >= end).map(offset => offset + 1))
+    }
+    for (let offset = 0; offset <= 580; offset++) {
+      expect(pending.firstAtOrAfter('b', offset)).toBe(expected.find(value => value >= offset) ?? -1)
+    }
+    expect(initial.firstAtOrAfter('b', 13)).toBe(16)
+  })
+
   it('reparses only the affected container', () => {
     const source = '[quote]Hello[/quote][box]World[/box]'
     const model = expectMatchesRebuild(source, ['[quote]Hello![/quote][box]World[/box]'])

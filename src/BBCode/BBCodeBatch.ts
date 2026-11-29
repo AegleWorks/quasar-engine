@@ -21,6 +21,7 @@ import { TagRegistry as Registry } from '../Model/TagRegistry'
 import type { BBCodeToken } from '../Lexer/BBCodeLexer'
 import { createBBCodeScanner } from '../Lexer/BBCodeLexer'
 import { parseTokensToGreen } from './Parser'
+import { markParsedRoot } from '../Syntax/PlainBlocks'
 import { greenToRedNode, type BBCodeDialect } from './BBCodeToGreenNode'
 import { HTMLRenderer, type HTMLRendererOptions } from '../Visitors/HTMLRenderer'
 
@@ -70,7 +71,7 @@ function compileToRed(source: string, options: BBCodeRenderOptions, registry: Ta
     extraTags,
     pairing,
   })
-  return greenToRedNode(green)
+  return markParsedRoot(greenToRedNode(green))
 }
 
 function rendererOptions(

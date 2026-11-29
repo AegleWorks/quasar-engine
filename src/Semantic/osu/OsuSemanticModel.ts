@@ -44,7 +44,7 @@ const NO_CLOSE: CloseState = { beforeClose: null, blank: false, ghost: false }
 const NO_AFTER_CLOSE: AfterCloseState = { afterClose: null, newlines: 0, ghost: false }
 
 export class OsuSemanticModel {
-  constructor(readonly dialect: BBCodeDialect) {}
+  constructor(readonly dialect: BBCodeDialect, readonly literalDocument = false) {}
 
   /**
    * Whether a stray closer in a box's body closes a tag its rich title left
@@ -226,10 +226,10 @@ export class OsuSemanticModel {
    * the tag outwards, exactly as `\n?\n?` counts.
    */
   isNewlineSwallowed(node: RedNode): boolean {
-    return this.eatenByOpeningTag(node)
+    return !this.literalDocument && (this.eatenByOpeningTag(node)
       || this.eatenByClosingTag(node)
       || this.eatenAfterClosingTag(node)
-      || this.eatenBeforeOpeningTag(node)
+      || this.eatenBeforeOpeningTag(node))
   }
 
 
@@ -259,7 +259,7 @@ export class OsuSemanticModel {
    * the line. Nothing here is dialect-gated: Miliastry breaks lines like osu!.
    */
   isBareLineBreak(node: RedNode): boolean {
-    return this.eatenEarlierByGhost(node)
+    return !this.literalDocument && this.eatenEarlierByGhost(node)
   }
 
   /** Walking back along `node`'s run of newlines: was one of them eaten by a ghost? */

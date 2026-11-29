@@ -93,17 +93,19 @@ export function isLineId(id: string): boolean {
 }
 
 /** The line of `container` that begins at child `from` (which must not break a line). */
-function lineAt(container: RedNode, from: number): TextLine {
-  const children = container.children
+function lineAt(container: RedNode, from: number, children?: readonly RedNode[]): TextLine {
+  const count = children?.length ?? container.childCount
   let to = from
-  while (to < children.length && !breaksLine(children[to].kind)) to++
+  while (to < count && !breaksLine(children?.[to].kind ?? container.green.childAt(to)!.kind)) to++
+  const first = children?.[from] ?? container.childAt(from)!
+  const last = children?.[to - 1] ?? container.childAt(to - 1)!
   return {
-    id: LINE_ID_PREFIX + children[from].id,
+    id: LINE_ID_PREFIX + first.id,
     container,
     from,
     to,
-    start: children[from].range.start,
-    end: children[to - 1].range.end,
+    start: first.range.start,
+    end: last.range.end,
   }
 }
 
@@ -118,7 +120,7 @@ export function linesOf(container: RedNode): TextLine[] {
       i++
       continue
     }
-    const line = lineAt(container, i)
+    const line = lineAt(container, i, children)
     lines.push(line)
     i = line.to
   }
@@ -142,9 +144,8 @@ export function lineOf(node: RedNode): TextLine | null {
     parent = parent.parent
   }
   if (parent === null || breaksLine(child.kind)) return null
-  const children = parent.children
   let from = child.index
-  while (from > 0 && !breaksLine(children[from - 1].kind)) from--
+  while (from > 0 && !breaksLine(parent.green.childAt(from - 1)!.kind)) from--
   return lineAt(parent, from)
 }
 
@@ -158,6 +159,7 @@ export function resolveLineId(root: RedNode, id: string): TextLine | null {
   const container = first?.parent
   if (!first || !container || !bearsLines(container) || breaksLine(first.kind)) return null
   const index = first.index
-  if (index > 0 && !breaksLine(container.children[index - 1].kind)) return null
-  return lineAt(container, index)
+  const children = container.children
+  if (index > 0 && !breaksLine(children[index - 1].kind)) return null
+  return lineAt(container, index, children)
 }

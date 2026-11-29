@@ -107,7 +107,14 @@ export interface ParseOptions {
     autoClosedAtRootEnd?: Map<number, readonly string[]>;
     /** Flat `[startByte, endByte, ...]` spans where `autoClosed.size > 0` (enables O(1) sub-block safety check). */
     autoClosedActiveSpans?: number[];
+    /** Restartable hard line breaks outside every parser frame. UTF-16 offsets. */
+    rootCheckpoints?: RootParseCheckpoint[];
   };
+}
+
+export interface RootParseCheckpoint {
+  offset: number
+  autoClosed: readonly string[] | null
 }
 
 /**
@@ -222,6 +229,8 @@ export function parseTokensToGreen(
   const autoClosed = new Set<string>(options.initialAutoClosed)
   const recordAutoClosed = options.parseStateOut?.autoClosedAtRootEnd
   const recordAutoClosedSpans = options.parseStateOut?.autoClosedActiveSpans
+  const rootCheckpoints = options.parseStateOut?.rootCheckpoints
+  let previousCheckpoint = 0
   let autoClosedSpanStart = autoClosed.size > 0 ? 0 : -1
   const markAutoClosedAdd = (byteStart: number) => {
     autoClosedDirty = true
@@ -869,9 +878,11 @@ export function parseTokensToGreen(
       // `empty_line [4..6]` — two nodes owning offset 5, which is exactly the
       // ambiguity that made `shiftRanges` impossible to write correctly.
       let first = true
+      let hardBreakEnd = 0
 
       let nl: BBCodeToken | null = tok
       while (nl !== null && nl.kind === 'newline') {
+        if (rootCheckpoints && !first) hardBreakEnd = nl.end
         // The first newline is soft spacing (ignored in block context); any
         // subsequent one is a hard empty line (rendered as `<br>` everywhere).
         addToParent(createLeaf(first ? 'spacing' : 'empty_line', '', nl.end - nl.start))
@@ -881,6 +892,11 @@ export function parseTokensToGreen(
         }
         first = false
         nl = next()
+      }
+      if (rootCheckpoints && stack.length === 0 && overflow.size === 0 &&
+        hardBreakEnd - previousCheckpoint >= 2048) {
+        rootCheckpoints.push({ offset: hardBreakEnd, autoClosed: getAutoClosedSnapshot() })
+        previousCheckpoint = hardBreakEnd
       }
       tok = nl
 

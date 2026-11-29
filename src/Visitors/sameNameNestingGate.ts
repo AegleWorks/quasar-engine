@@ -90,7 +90,11 @@ export function mayHaveSameNameNesting(source: string): boolean {
     if (slot !== -1) {
       const next = source.charCodeAt(cursor)
       if (next === CLOSE_BRACKET) end = cursor
-      else if (next === EQUALS) end = source.indexOf(']', cursor + 1)
+      else if (next === EQUALS) {
+        end = source.indexOf(']', cursor + 1)
+        // Every tag needs a closing bracket. No later opener can match either.
+        if (end === -1) return false
+      }
     }
 
     if (end === -1) {

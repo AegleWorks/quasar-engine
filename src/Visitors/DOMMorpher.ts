@@ -20,7 +20,7 @@ export function morphHTML(container: HTMLElement, newHTML: string): void {
   const template = document.createElement('template')
   template.innerHTML = newHTML
 
-  morphNodes(container, template.content)
+  morphNodes(container, template.content, true)
 }
 
 /**
@@ -43,7 +43,7 @@ export function morphHTML(container: HTMLElement, newHTML: string): void {
  * new and reduce the morpher to a full replacement. That needs identity that is
  * stable across re-parses first.
  */
-function morphNodes(parent: Node, newParent: Node): void {
+function morphNodes(parent: Node, newParent: Node, moveNewNodes: boolean): void {
   const oldNodes = parent.childNodes
   const newNodes = newParent.childNodes
 
@@ -83,7 +83,7 @@ function morphNodes(parent: Node, newParent: Node): void {
     const newNode = newChildren[i]
 
     if (!oldNode && newNode) {
-      parent.insertBefore(newNode.cloneNode(true), suffixAnchor)
+      parent.insertBefore(moveNewNodes ? newNode : newNode.cloneNode(true), suffixAnchor)
     } else if (oldNode && !newNode) {
       parent.removeChild(oldNode)
     } else if (oldNode && newNode) {
@@ -97,10 +97,10 @@ function morphNodes(parent: Node, newParent: Node): void {
         newNode.nodeType === 1 &&
         (oldNode as Element).tagName === (newNode as Element).tagName
       ) {
-        morphElement(oldNode as Element, newNode as Element)
+        reconcileElement(oldNode as Element, newNode as Element, moveNewNodes)
       } else {
         // Different tag or nodeType: replace node
-        oldNode.parentNode!.replaceChild(newNode.cloneNode(true), oldNode)
+        oldNode.parentNode!.replaceChild(moveNewNodes ? newNode : newNode.cloneNode(true), oldNode)
       }
     }
   }
@@ -112,6 +112,15 @@ function morphNodes(parent: Node, newParent: Node): void {
  * and recursively morphs child nodes.
  */
 export function morphElement(oldEl: Element, newEl: Element): void {
+  reconcileElement(oldEl, newEl, false)
+}
+
+/** Adopt inserted subtrees from a freshly parsed, disposable template. */
+export function morphTemplateElement(oldEl: Element, newEl: Element): void {
+  reconcileElement(oldEl, newEl, true)
+}
+
+function reconcileElement(oldEl: Element, newEl: Element, moveNewNodes: boolean): void {
   // Preserve interactive runtime states (such as <details open> for spoilerboxes and boxes)
   if (oldEl.tagName === 'DETAILS' && oldEl.hasAttribute('open')) {
     newEl.setAttribute('open', '')
@@ -170,5 +179,5 @@ export function morphElement(oldEl: Element, newEl: Element): void {
   }
 
   // Morph child nodes recursively
-  morphNodes(oldEl, newEl)
+  morphNodes(oldEl, newEl, moveNewNodes)
 }

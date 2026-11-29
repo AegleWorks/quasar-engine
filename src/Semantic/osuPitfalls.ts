@@ -182,10 +182,10 @@ function bridgesRun(s: RedNode): boolean {
  */
 function runSide(node: RedNode, step: -1 | 1, reach: number): RedNode[] {
   const out: RedNode[] = []
-  const siblings = node.parent?.children
-  if (!siblings) return out
-  for (let j = node.index + step; j >= 0 && j < siblings.length && out.length < reach; j += step) {
-    const s = siblings[j]
+  const parent = node.parent
+  if (parent === null) return out
+  for (let j = node.index + step; j >= 0 && j < parent.childCount && out.length < reach; j += step) {
+    const s = parent.childAt(j)!
     if (s.kind === 'color') out.push(s)
     else if (!bridgesRun(s)) break
   }

@@ -14,6 +14,7 @@
  */
 
 import { GreenNode } from './GreenNode'
+import { invalidateParsedRoot } from './PlainBlocks'
 import {
   flattenRedSumTree,
   redSumAt,
@@ -376,6 +377,7 @@ export class RedNode {
     if (!RedNode._isMutating) {
       throw new Error('RedNode mutation is only allowed within a mutation boundary (use RedNode.allowMutation).')
     }
+    invalidateParsedRoot(this.root)
   }
 
   // ─── Properties ──────────────────────────────────────────
@@ -628,7 +630,9 @@ export class RedNode {
     if (children.length === 0) return
     if (this._redTree === null && this._childrenArr === NO_CHILDREN) {
       this._childrenArr = children
+      if (children.length > this.green.childCount) invalidateParsedRoot(this.root)
     } else {
+      invalidateParsedRoot(this.root)
       this.ownChildren.push(...children)
     }
   }

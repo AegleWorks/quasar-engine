@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
+import { RedNode } from '../Syntax/RedNode'
 
 /**
  * A render's id mode belongs to its renderer, not to the process.
@@ -15,6 +16,16 @@ import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 describe('HTMLRenderer — id mode is per renderer', () => {
   const editorDoc = new BBCodeDocumentModel({ source: '[notice]editor[/notice]', dialect: 'osu' })
   const editorRenderer = new HTMLRenderer({ dialect: 'osu' })
+
+  it('rechecks newline context after a structural mutation of a parsed document', () => {
+    const root = new BBCodeDocumentModel({ source: 'first\n\nsecond' }).redRoot!
+    const notice = new BBCodeDocumentModel({ source: '[notice]first[/notice]' }).redRoot!.childAt(0)!
+    const renderer = new HTMLRenderer({ idMode: 'none' })
+    renderer.render(root)
+    RedNode.allowMutation(() => root.replaceChild(root.childAt(0)!.id, notice))
+    const reference = new BBCodeDocumentModel({ source: '[notice]first[/notice]\n\nsecond' }).redRoot!
+    expect(renderer.render(root)).toBe(new HTMLRenderer({ idMode: 'none' }).render(reference))
+  })
 
   it('renderForum renders without ids and leaves the process default alone', () => {
     const before = HTMLRenderer.idMode

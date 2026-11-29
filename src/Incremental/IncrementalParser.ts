@@ -55,10 +55,14 @@
 import { RedNode } from '../Syntax/RedNode'
 import { GreenNode } from '../Syntax/GreenNode'
 import { spliceGreen, withChildrenSpliced, type SpineStep } from '../Syntax/greenEdit'
+import { ParseCheckpoints } from './ParseCheckpoints'
 import { tagToNodeKind } from '../BBCode/BBCodeToGreenNode'
-import { MAX_NESTING_DEPTH } from '../BBCode/Parser'
+import { MAX_NESTING_DEPTH, type ParseOptions, type RootParseCheckpoint } from '../BBCode/Parser'
 import { BracketDepthIndex } from './BracketIndex'
+import { PendingOffsets } from './PendingOffsets'
 import type { TextChange } from './ChangeTracker'
+import type { BlockSplice } from './BlockSplice'
+import type { SourceReader } from '../Source/EditedText'
 
 /**
  * A span of the source, `[start, end)`, in the coordinates of the text the
@@ -91,6 +95,11 @@ export interface ReparseParseOptions {
    * (`MAX_NESTING_DEPTH`) counts from the document, not from the window.
    */
   depth?: number
+  /** Resume from a root hard break with the old parser's pending names. */
+  checkpoint?: {
+    initialAutoClosed: readonly string[] | null
+    output: NonNullable<ParseOptions['parseStateOut']>
+  }
 }
 
 /** Tags a green node opened (leading delimiter), as opposed to text, newlines and paragraphs. */
@@ -168,6 +177,7 @@ export interface ReparseResult {
    * `findReparseWindow`), and those siblings are new nodes as well.
    */
   window: SourceSpan | null
+  blockSplice?: BlockSplice
 }
 
 export type FallbackReason =
@@ -466,61 +476,11 @@ interface PendingSpan {
  * passes edits that leave the crossings OUTSIDE the window where they were,
  * and the crossings inside it are re-measured from the re-parsed window.
  */
-/** Binary-search first value `>= target` in a sorted ascending array, or `-1`. */
-function firstAtOrAfter(sorted: readonly number[] | undefined, target: number): number {
-  if (!sorted || sorted.length === 0) return -1
-  let lo = 0
-  let hi = sorted.length
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    if (sorted[mid] < target) lo = mid + 1
-    else hi = mid
-  }
-  return lo < sorted.length ? sorted[lo] : -1
-}
-
-function shiftOffsetMap(
-  prev: ReadonlyMap<string, readonly number[]>,
-  born: ReadonlyMap<string, readonly number[]> | undefined,
-  windowStart: number,
-  windowEndOld: number,
-  delta: number,
-): Map<string, number[]> {
-  const next = new Map<string, number[]>()
-  for (const [kind, list] of prev) {
-    const merged: number[] = []
-    const bornList = born?.get(kind)
-    let insertedBorn = false
-    for (let i = 0; i < list.length; i++) {
-      const off = list[i]
-      if (off < windowStart) {
-        merged.push(off)
-      } else if (off >= windowEndOld) {
-        if (!insertedBorn && bornList) {
-          for (let j = 0; j < bornList.length; j++) merged.push(bornList[j])
-          insertedBorn = true
-        }
-        merged.push(off + delta)
-      }
-    }
-    if (!insertedBorn && bornList) {
-      for (let j = 0; j < bornList.length; j++) merged.push(bornList[j])
-    }
-    if (merged.length > 0) next.set(kind, merged)
-  }
-  if (born) {
-    for (const [kind, bornList] of born) {
-      if (!next.has(kind) && bornList.length > 0) next.set(kind, bornList.slice())
-    }
-  }
-  return next
-}
-
 class PendingSpans {
   constructor(
     private readonly spans: readonly PendingSpan[],
-    private readonly orphanClosers: ReadonlyMap<string, readonly number[]> = new Map(),
-    private readonly openers: ReadonlyMap<string, readonly number[]> = new Map(),
+    private readonly orphanClosers = PendingOffsets.fromOffsets(new Map()),
+    private readonly openers = PendingOffsets.fromOffsets(new Map()),
   ) {}
 
   /**
@@ -546,8 +506,8 @@ class PendingSpans {
    * offset, or `Infinity` if neither exists). Otherwise returns `null`.
    */
   safeRetirementBeforeOrphan(kind: string, offset: number): number | null {
-    const firstOrphan = firstAtOrAfter(this.orphanClosers.get(kind), offset)
-    const firstOpener = firstAtOrAfter(this.openers.get(kind), offset)
+    const firstOrphan = this.orphanClosers.firstAtOrAfter(kind, offset)
+    const firstOpener = this.openers.firstAtOrAfter(kind, offset)
     if (firstOrphan === -1) return firstOpener === -1 ? Number.POSITIVE_INFINITY : firstOpener
     if (firstOpener !== -1 && firstOpener < firstOrphan) return firstOpener
     return null
@@ -567,9 +527,9 @@ class PendingSpans {
     windowStart: number,
     windowEndOld: number,
     delta: number,
-    born: readonly PendingSpan[] = [],
-    bornOrphans?: ReadonlyMap<string, readonly number[]>,
-    bornOpeners?: ReadonlyMap<string, readonly number[]>,
+    born: readonly PendingSpan[],
+    bornOrphans: ReadonlyMap<string, readonly number[]>,
+    bornOpeners: ReadonlyMap<string, readonly number[]>,
     relaxedAdds?: ReadonlyArray<{ kind: string; end: number }>,
     relaxedRemovals?: readonly string[],
   ): PendingSpans {
@@ -600,8 +560,8 @@ class PendingSpans {
       }
     }
 
-    const nextOrphans = shiftOffsetMap(this.orphanClosers, bornOrphans, windowStart, windowEndOld, delta)
-    const nextOpeners = shiftOffsetMap(this.openers, bornOpeners, windowStart, windowEndOld, delta)
+    const nextOrphans = this.orphanClosers.replace(windowStart, windowEndOld, delta, bornOrphans)
+    const nextOpeners = this.openers.replace(windowStart, windowEndOld, delta, bornOpeners)
     return new PendingSpans(spans, nextOrphans, nextOpeners)
   }
 }
@@ -610,7 +570,7 @@ function collectPendingSpans(root: GreenNode): PendingSpans {
   const orphans = new Map<string, number[]>()
   const openers = new Map<string, number[]>()
   const spans = pendingSpansOf(root, 0, Number.POSITIVE_INFINITY, orphans, openers)
-  return new PendingSpans(spans, orphans, openers)
+  return new PendingSpans(spans, PendingOffsets.fromOffsets(orphans), PendingOffsets.fromOffsets(openers))
 }
 
 /**
@@ -914,6 +874,11 @@ interface DescentPath extends CandidateWindow {
   levelKinds: string[]
 }
 
+function samePendingNames(a: readonly string[] | null, b: readonly string[] | null): boolean {
+  if (a === null || b === null) return a === b
+  return a.length === b.length && a.every(name => b.includes(name))
+}
+
 /**
  * The same run, widened to the right: one more sibling, then three, seven…
  * doubling until it reaches the parent's last child. What a narrow window
@@ -982,7 +947,12 @@ interface BracketRun {
 const ZERO_RUN: BracketRun = { sum: 0, min: 0 }
 
 /** `acc` continued over `[from, to)` of `text`. */
-function bracketRun(text: string, from: number, to: number, acc: BracketRun): BracketRun {
+function bracketRun(text: SourceReader, from: number, to: number, acc: BracketRun): BracketRun {
+  if (typeof text !== 'string') {
+    text = text.slice(from, to)
+    from = 0
+    to = text.length
+  }
   let sum = acc.sum
   let min = acc.min
   for (let k = from; k < to; k++) {
@@ -1027,6 +997,70 @@ export class IncrementalParser {
    */
   private pendingRoot: GreenNode | null = null
   private pendingSpans = new PendingSpans([])
+  private readonly checkpoints = new WeakMap<GreenNode, ParseCheckpoints>()
+
+  rememberCheckpoints(root: GreenNode, points: readonly RootParseCheckpoint[], registryVersion: number): void {
+    if (points.length > 0) this.checkpoints.set(root, ParseCheckpoints.from(points, registryVersion))
+  }
+
+  /**
+   * Resume from a real parser state at a hard break and splice only if the
+   * new parse reaches an old hard break in exactly the same state.
+   */
+  private restartAtCheckpoint(
+    root: GreenNode,
+    index: ParseCheckpoints,
+    change: TextChange,
+    source: SourceReader,
+    delta: number,
+    parse: (text: string, options?: ReparseParseOptions) => GreenNode,
+  ): { green: GreenNode; window: SourceSpan; blockSplice: BlockSplice } | null {
+    const leftIndex = index.after(change.start - 1) - 1
+    const rightIndex = index.after(change.end)
+    const right = index.at(rightIndex)
+    if (!right) return null
+    const left = index.at(leftIndex)
+    if (right.offset === root.width) return null
+    const start = left?.offset ?? 0
+    const end = right.offset + delta
+    const size = end - start
+    if (size > change.text.length + LADDER_BUDGET_FLOOR ||
+      size > source.length * this.maxRegionFraction) return null
+    // No lexical token or newline run can straddle either splice boundary.
+    if (source.charCodeAt(end - 1) !== 10 || /[\r\n]/.test(source.charAt(end))) return null
+    if (!this.bracketsCloseBefore(root, change, source, start) ||
+      this.brackets.depthAt(source, end) !== 0) return null
+    const rootIndex = (offset: number): number => {
+      if (offset === 0) return 0
+      const hit = root.findChildAtRelOffset(offset)
+      const node = root.childAt(hit.index)
+      return node?.kind === 'empty_line' && hit.offset + node.width === offset ? hit.index + 1 : -1
+    }
+    const from = rootIndex(start)
+    const to = rootIndex(right.offset)
+    if (from === -1 || to === -1) return null
+
+    const output: NonNullable<ParseOptions['parseStateOut']> = {
+      stackDepthAtEnd: 0,
+      endAutoClosed: null,
+      rootCheckpoints: [],
+    }
+    const region = parse(source.slice(start, end), {
+      normalizeParagraphs: true,
+      checkpoint: { initialAutoClosed: left?.autoClosed ?? null, output },
+    })
+    if (region.kind !== 'document' || region.width !== size || output.stackDepthAtEnd !== 0 ||
+      region.childAt(region.childCount - 1)?.kind !== 'empty_line' ||
+      !samePendingNames(output.endAutoClosed, right.autoClosed)) return null
+
+    const green = withChildrenSpliced(root, from, to, region.children)
+    const points: RootParseCheckpoint[] = []
+    for (const point of output.rootCheckpoints!) {
+      if (point.offset < size) points.push({ ...point, offset: start + point.offset })
+    }
+    this.checkpoints.set(green, index.replace(leftIndex + 1, rightIndex, points, delta))
+    return { green, window: { start, end }, blockSplice: { from, oldTo: to, newTo: from + region.childCount } }
+  }
 
   /**
    * The thresholds are constructor options because they are performance
@@ -1072,7 +1106,7 @@ export class IncrementalParser {
   private bracketsCloseBefore(
     oldGreen: GreenNode,
     change: TextChange,
-    newSource: string,
+    newSource: SourceReader,
     end: number,
   ): boolean {
     if (!this.bracketsSynced) this.syncBrackets(oldGreen, change, newSource)
@@ -1113,7 +1147,7 @@ export class IncrementalParser {
    */
   private unmatchedStayUnmatched(
     change: TextChange,
-    newSource: string,
+    newSource: SourceReader,
     removedText: string | undefined,
     windowStart: number,
     windowEndNew: number,
@@ -1139,7 +1173,7 @@ export class IncrementalParser {
   }
 
   /** Brings the bracket index across `change`, once per `reparse` call. */
-  private syncBrackets(oldGreen: GreenNode, change: TextChange, newSource: string): void {
+  private syncBrackets(oldGreen: GreenNode, change: TextChange, newSource: SourceReader): void {
     const inSync = this.bracketsRoot === oldGreen
     // Unkeyed while it is being moved: should the parse callback throw
     // halfway through this call, no later call can mistake the half-moved
@@ -1165,10 +1199,11 @@ export class IncrementalParser {
     oldRed: RedNode,
     oldGreen: GreenNode,
     change: TextChange,
-    newSource: string,
+    newSource: SourceReader,
     parseCallback: (text: string, options?: ReparseParseOptions) => GreenNode,
     buildRedCallback: (green: GreenNode) => RedNode,
     removedText?: string,
+    registryVersion?: number,
   ): ReparseResult {
     const startTime = performance.now()
     const delta = change.text.length - (change.end - change.start)
@@ -1192,7 +1227,7 @@ export class IncrementalParser {
 
     const fullRebuild = (reason: FallbackReason, tFind: number): ReparseResult => {
       const t0 = performance.now()
-      const green = parseCallback(newSource)
+      const green = parseCallback(newSource.toString())
       const tParse = performance.now() - t0
       const t1 = performance.now()
       const red = buildRedCallback(green)
@@ -1227,6 +1262,34 @@ export class IncrementalParser {
     const oldLength = newSource.length - delta
     if (oldGreen.width !== oldLength) {
       return fullRebuild('stale-ranges', 0)
+    }
+
+    const stored = this.checkpoints.get(oldGreen)
+    const checkpoints = stored?.registryVersion === registryVersion ? stored : undefined
+    const restartEarly = Math.max(change.text.length, change.end - change.start) >= 1024
+    const tryRestart = (): ReparseResult | null => {
+      if (!checkpoints) return null
+      const beforeParse = performance.now()
+      const restarted = this.restartAtCheckpoint(oldGreen, checkpoints, change, newSource, delta, parseCallback)
+      if (restarted === null) return null
+      const beforeBuild = performance.now()
+      const red = buildRedCallback(restarted.green)
+      const endTime = performance.now()
+      return keyed({
+        ...restarted,
+        red,
+        affectedNodes: [red],
+        duration: endTime - startTime,
+        timings: {
+          findAffected: 0, safeBoundary: 0, parse: beforeBuild - beforeParse,
+          buildRed: endTime - beforeBuild, mutate: 0, other: beforeParse - startTime,
+        },
+        path: 'incremental',
+      })
+    }
+    if (restartEarly) {
+      const restarted = tryRestart()
+      if (restarted !== null) return restarted
     }
 
     // ─── 1. Find the sibling window around the change ───────────
@@ -1291,26 +1354,27 @@ export class IncrementalParser {
         continue
       }
 
-      const region = newSource.slice(windowStart, windowEnd + delta)
-      const tParse0 = performance.now()
       // Paragraph grouping happens at the root and only there, so the window's
       // content is root content exactly when its parent is the document.
       const isRoot = parent.kind === 'document'
       let depth = opensFrame(parent) ? 1 : 0
       for (const step of spine) if (opensFrame(step.node)) depth++
-      const parsedRegion = parseCallback(region, { normalizeParagraphs: isRoot, depth })
-      tParse += performance.now() - tParse0
-
       // Near the nesting limit, which closer answers which opener can hang on
       // text outside the window (see `MAX_NESTING_DEPTH`). Each nested tag
       // takes at least three characters, so a short window far from the limit
-      // cannot reach it and skips the walk.
+      // cannot reach it and skips the walk. Check the old tree before parsing
+      // the candidate, since its depth alone can require a full rebuild.
       const headroom = MAX_NESTING_DEPTH - depth
-      if (
-        (windowEnd - windowStart >= 3 * headroom &&
-          nestsAtLeast(parent.sliceChildren(from, to), headroom)) ||
-        (region.length >= 3 * headroom && nestsAtLeast(parsedRegion.children as readonly GreenNode[], headroom))
-      ) {
+      if (windowEnd - windowStart >= 3 * headroom && nestsAtLeast(parent.sliceChildren(from, to), headroom)) {
+        failure ??= { reason: 'nesting-limit' }
+        break
+      }
+
+      const region = newSource.slice(windowStart, windowEnd + delta)
+      const tParse0 = performance.now()
+      const parsedRegion = parseCallback(region, { normalizeParagraphs: isRoot, depth })
+      tParse += performance.now() - tParse0
+      if (region.length >= 3 * headroom && nestsAtLeast(parsedRegion.children, headroom)) {
         failure ??= { reason: 'nesting-limit' }
         break
       }
@@ -1378,6 +1442,24 @@ export class IncrementalParser {
       const tMutate0 = performance.now()
       const newParent = withChildrenSpliced(parent, from, to, newChildren)
       const newGreenRoot = spliceGreen(spine, newParent)
+      if (checkpoints) {
+        // A root text/line window with no tags creates or retires no pending
+        // names. Other window proofs may allow changes to pending state, so
+        // only their unchanged prefix can keep exact checkpoints.
+        const literalEdit = isRoot && bracketsClose && removedText !== undefined &&
+          !region.includes('[') && !/[\[\]\r\n]/.test(removedText) && !/[\[\]\r\n]/.test(change.text)
+        if (literalEdit && delta === 0) {
+          this.checkpoints.set(newGreenRoot, checkpoints)
+        } else {
+          const count = checkpoints.after(windowStart - 1)
+          if (literalEdit) {
+            const tail = checkpoints.after(windowEnd)
+            this.checkpoints.set(newGreenRoot, checkpoints.replace(count, tail, [], delta))
+          } else if (count > 0) {
+            this.checkpoints.set(newGreenRoot, checkpoints.replace(count, checkpoints.count, [], 0))
+          }
+        }
+      }
       const tMutate = performance.now() - tMutate0
 
       const tBuild0 = performance.now()
@@ -1402,10 +1484,23 @@ export class IncrementalParser {
         path: 'incremental',
         // The region, in the coordinates of the text it now describes.
         window: { start: windowStart, end: windowEnd + delta },
+        blockSplice: spine.length === 0
+          ? { from, oldTo: to, newTo: from + newChildren.length }
+          : {
+            from: spine[0].index,
+            oldTo: spine[0].index + 1,
+            newTo: spine[0].index + 1,
+            ...(spine.length === 1 ? { children: { from, oldTo: to, newTo: from + newChildren.length } } : {}),
+          },
       })
     }
 
-    const result = fullRebuild(failure?.reason ?? 'no-window', tFind)
+    const reason = failure?.reason ?? 'no-window'
+    if (!restartEarly && (reason === 'nesting-limit' || reason === 'region-too-large')) {
+      const restarted = tryRestart()
+      if (restarted !== null) return restarted
+    }
+    const result = fullRebuild(reason, tFind)
     result.isolation = failure?.isolation
     result.escalations = escalations
     return result

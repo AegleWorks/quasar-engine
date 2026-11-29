@@ -28,8 +28,9 @@ import type { ReparseParseOptions } from '../Incremental/IncrementalParser'
 import { GreenNodePool, type InterningMode } from '../Syntax/GreenNodePool'
 import { GreenNode, greenLeaf } from '../Syntax/GreenNode'
 import { RedNode } from '../Syntax/RedNode'
+import { isParsedRoot, markParsedRoot } from '../Syntax/PlainBlocks'
 import { greenToRedNode, greenToRedNodeReusing, type BBCodeDialect } from './BBCodeToGreenNode'
-import { parseTokensToGreen } from './Parser'
+import { parseTokensToGreen, type ParseOptions, type RootParseCheckpoint } from './Parser'
 import { createBBCodeScanner } from '../Lexer/BBCodeLexer'
 import { BBCodeExporter } from '../Visitors/BBCodeExporter'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
@@ -73,6 +74,7 @@ export class BBCodeDocumentModel extends DocumentModel {
   private _strictMode: boolean
   private _dialect: BBCodeDialect
   private _pairing: 'quasar' | 'osu'
+  private readonly recordCheckpoints: boolean
   /** Per-document interner, or null when interning is off. */
   private _interner: GreenNodePool | null
   /** Memoized parser `extraTags`, rebuilt only when the registry changes. */
@@ -106,6 +108,7 @@ export class BBCodeDocumentModel extends DocumentModel {
     this._strictMode = options.strictMode ?? false
     this._dialect = options.dialect ?? options.mode ?? 'miliastry'
     this._pairing = pairing
+    this.recordCheckpoints = pairing === 'quasar' && options.incremental !== false
     // The analyzer is built by `super()`, before this line could have run,
     // so the dialect it suggests unknown-tag replacements from is set here.
     this.semanticAnalyzer.dialect = this._dialect
@@ -178,6 +181,10 @@ export class BBCodeDocumentModel extends DocumentModel {
       }
 
       // 2. Parse: tokens → GreenNode (with proper empty_line handling)
+      const checkpoints: RootParseCheckpoint[] | undefined =
+        options === undefined && this.recordCheckpoints && source.length >= 8192 ? [] : undefined
+      const state: ParseOptions['parseStateOut'] = options?.checkpoint?.output ??
+        (checkpoints && { stackDepthAtEnd: 0, endAutoClosed: null, rootCheckpoints: checkpoints })
       const green = parseTokensToGreen(tokens, source, {
         strictMode: this._strictMode,
         dialect: this._dialect,
@@ -186,8 +193,11 @@ export class BBCodeDocumentModel extends DocumentModel {
         interner: this._interner ?? undefined,
         extraTags: this._extraTags ?? undefined,
         pairing: this._pairing,
+        initialAutoClosed: options?.checkpoint?.initialAutoClosed ?? undefined,
+        parseStateOut: state,
       })
 
+      if (checkpoints) this.incrementalParser.rememberCheckpoints(green, checkpoints, this.tagRegistry.version)
       return green
     } catch (error) {
       console.warn('[BBCodeDocumentModel] Parse error:', error)
@@ -201,7 +211,7 @@ export class BBCodeDocumentModel extends DocumentModel {
    * from BBCode attributes in the process.
    */
   protected buildRedFromGreen(green: GreenNode): RedNode {
-    return greenToRedNode(green)
+    return markParsedRoot(greenToRedNode(green))
   }
 
   /**
@@ -214,7 +224,8 @@ export class BBCodeDocumentModel extends DocumentModel {
     oldRed: RedNode,
     stats?: { adopted: number },
   ): RedNode {
-    return greenToRedNodeReusing(green, oldRed, 0, stats)
+    const current = greenToRedNodeReusing(green, oldRed, 0, stats)
+    return isParsedRoot(oldRed) ? markParsedRoot(current) : current
   }
 
   /**

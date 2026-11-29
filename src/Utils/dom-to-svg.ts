@@ -109,13 +109,19 @@ export function domToSVG(root: HTMLElement, options: DomToSVGOptions = {}): stri
 function liftBlockContainment(root: HTMLElement, maxHeight?: number): () => void {
   if (!root.hasAttribute('data-bb-contain')) return () => {}
   const children = Array.from(root.children).filter((c): c is HTMLElement => c instanceof HTMLElement)
-  const lifted: HTMLElement[] = []
+  const lifted: Array<{ child: HTMLElement; visibility: string; priority: string }> = []
+  const lift = (child: HTMLElement) => {
+    const visibility = child.style.getPropertyValue('content-visibility')
+    const priority = child.style.getPropertyPriority('content-visibility')
+    lifted.push({ child, visibility, priority })
+    child.style.contentVisibility = 'visible'
+  }
+  const restore = ({ child, visibility, priority }: (typeof lifted)[number]) => {
+    child.style.setProperty('content-visibility', visibility, priority)
+  }
 
   if (maxHeight === undefined) {
-    for (const child of children) {
-      child.style.contentVisibility = 'visible'
-      lifted.push(child)
-    }
+    for (const child of children) lift(child)
   } else {
     // Batch writes in chunks before measuring so we avoid one forced full-document
     // layout per child while still stopping early near `maxHeight`.
@@ -123,19 +129,20 @@ function liftBlockContainment(root: HTMLElement, maxHeight?: number): () => void
     let total = 0
     for (let i = 0; i < children.length && total < maxHeight; i += BATCH) {
       const end = Math.min(children.length, i + BATCH)
-      for (let j = i; j < end; j++) {
-        children[j].style.contentVisibility = 'visible'
-        lifted.push(children[j])
-      }
+      for (let j = i; j < end; j++) lift(children[j])
       for (let j = i; j < end; j++) {
         total += children[j].getBoundingClientRect().height
-        if (total >= maxHeight) break
+        if (total >= maxHeight) {
+          // Put the unused tail of the final batch back before capture.
+          for (const block of lifted.splice(j + 1)) restore(block)
+          break
+        }
       }
     }
   }
 
   return () => {
-    for (const child of lifted) child.style.contentVisibility = ''
+    for (const block of lifted) restore(block)
   }
 }
 

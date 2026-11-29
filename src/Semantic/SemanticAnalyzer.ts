@@ -602,10 +602,10 @@ function collectCandidatesAt(
     if (match) out.openers.push({ node, tag: match[1].toLowerCase(), start, end: start + width })
   }
 
-  const children = node.children
-  if (children.length >= 3) {
+  if (node.childCount >= 3) {
     const items: CollapsibleGradient[] = []
     if (collapsibleGradientsAt(node.green, start, items) > 0) {
+      const children = node.children
       // Each run starts at one of the children; items come out in child
       // order, so one forward cursor over the offsets finds them all.
       let offset = start + node.green.leadingWidth
@@ -1222,29 +1222,44 @@ function depthOf(node: RedNode): number {
   return d
 }
 
-function deriveMaps(candidates: Candidates): DocumentMaps {
-  const gradients = new Map<string, CollapsibleGradient>()
-  const gradientsByNode = new Map<RedNode, CollapsibleGradient>()
-  for (const run of candidates.gradients) {
-    gradients.set(run.node.id, run.item)
-    gradientsByNode.set(run.node, run.item)
+function sameCandidates<T>(before: readonly T[], after: readonly T[]): boolean {
+  return before.length === after.length && before.every((entry, index) => entry === after[index])
+}
+
+function deriveMaps(candidates: Candidates, previous?: AnalysisSnapshot): DocumentMaps {
+  const literal = previous && sameCandidates(previous.candidates.literals, candidates.literals)
+    ? previous.maps.literal : pairLiteralTags(candidates.literals)
+
+  let gradients: DocumentMaps['gradients']
+  let gradientsByNode: DocumentMaps['gradientsByNode']
+  if (previous && sameCandidates(previous.candidates.gradients, candidates.gradients)) {
+    ;({ gradients, gradientsByNode } = previous.maps)
+  } else {
+    gradients = new Map()
+    gradientsByNode = new Map()
+    for (const run of candidates.gradients) {
+      gradients.set(run.node.id, run.item)
+      gradientsByNode.set(run.node, run.item)
+    }
   }
-  const crossings = pairCrossings(candidates.openers, candidates.closers)
-  const openers = new Set<RedNode>()
-  const crossedByNode = new Map<RedNode, CrossedTags>()
-  for (const opener of candidates.openers) {
-    openers.add(opener.node)
-    const crossing = crossings.get(opener.node.id)
-    if (crossing !== undefined) crossedByNode.set(opener.node, crossing)
+
+  let crossings: DocumentMaps['crossings']
+  let openers: DocumentMaps['openers']
+  let crossedByNode: DocumentMaps['crossedByNode']
+  if (previous && sameCandidates(previous.candidates.openers, candidates.openers) &&
+    sameCandidates(previous.candidates.closers, candidates.closers)) {
+    ;({ crossings, openers, crossedByNode } = previous.maps)
+  } else {
+    crossings = pairCrossings(candidates.openers, candidates.closers)
+    openers = new Set()
+    crossedByNode = new Map()
+    for (const opener of candidates.openers) {
+      openers.add(opener.node)
+      const crossing = crossings.get(opener.node.id)
+      if (crossing !== undefined) crossedByNode.set(opener.node, crossing)
+    }
   }
-  return {
-    literal: pairLiteralTags(candidates.literals),
-    crossings,
-    openers,
-    crossedByNode,
-    gradients,
-    gradientsByNode,
-  }
+  return { literal, crossings, openers, crossedByNode, gradients, gradientsByNode }
 }
 
 /**
@@ -1292,21 +1307,28 @@ function descendWindow(
   source: string,
   out: Candidates,
   nodes: RedNode[],
+  syncKept: boolean,
 ): void {
   nodes.push(node)
   collectCandidatesAt(node, start, inCode, source, out)
-  const children = node.children
-  if (children.length === 0) return
+  if (node.childCount === 0) return
+  // A replaced ancestor may adopt a lazy SumTree branch without touching
+  // its red children. Existing dependencies outside the window need those
+  // children attached before their parent chains are checked below.
+  if (syncKept && node.redTree !== null) void node.children
   const code = inCode || node.kind === 'code'
-  let offset = start + node.green.leadingWidth
-  for (let i = 0; i < children.length; i++) {
+  const base = start + node.green.leadingWidth
+  const hit = node.green.findChildAtRelOffset(window.start - base)
+  let offset = base + hit.offset
+  for (let i = hit.index; i < node.childCount; i++) {
     const childStart = offset
-    const childEnd = offset + children[i].green.width
+    if (childStart > window.end) break
+    const childEnd = offset + node.green.childAt(i)!.width
     if (
       (childStart < window.end && childEnd > window.start) ||
       (childStart <= window.start && window.end <= childEnd)
     ) {
-      descendWindow(children[i], childStart, code, window, source, out, nodes)
+      descendWindow(node.childAt(i)!, childStart, code, window, source, out, nodes, syncKept)
     }
     offset = childEnd
   }
@@ -1702,41 +1724,42 @@ export class SemanticAnalyzer {
     ) return null
     const startTime = performance.now()
     if (this._dispatchDirty) this.rebuildDispatch()
-    // Sync lazy RedSumTree parent links and exact offsets for top-level children
-    // so `isAttached(c.node, root)` and cached `c.node.range` reads below agree
-    // with the new root (runs only on debounced/idle analysis, off keystrokes).
-    if (root.redTree !== null) void root.children
+    const previous = snapshot.candidates
+    const syncKept = snapshot.diagNodes.length > 0 || previous.literals.length > 0 ||
+      previous.openers.length > 0 || previous.closers.length > 0 || previous.gradients.length > 0
 
     // ── 1. The window ──
     const fresh = emptyCandidates()
     const visited: RedNode[] = []
-    descendWindow(root, root.range.start, false, window, source, fresh, visited)
+    descendWindow(root, root.range.start, false, window, source, fresh, visited, syncKept)
     const visitedSet = new Set<RedNode>(visited)
 
     // ── 2. Kept candidates, at their current offsets ──
     // `shiftById` remembers how far each kept candidate moved, for the diff.
-    const previous = snapshot.candidates
     const kept = emptyCandidates()
     const keptById = new Map<string, RedNode>()
     const shiftById = new Map<string, number>()
     for (const c of previous.literals) {
       if (visitedSet.has(c.node) || !isAttached(c.node, root)) continue
       const range = c.node.range
-      kept.literals.push({ node: c.node, tag: c.tag, close: c.close, start: range.start, end: range.end })
+      kept.literals.push(range.start === c.start && range.end === c.end
+        ? c : { ...c, start: range.start, end: range.end })
       keptById.set(c.node.id, c.node)
       shiftById.set(c.node.id, range.start - c.start)
     }
     for (const c of previous.openers) {
       if (visitedSet.has(c.node) || !isAttached(c.node, root)) continue
       const range = c.node.range
-      kept.openers.push({ node: c.node, tag: c.tag, start: range.start, end: range.end })
+      kept.openers.push(range.start === c.start && range.end === c.end
+        ? c : { ...c, start: range.start, end: range.end })
       keptById.set(c.node.id, c.node)
       shiftById.set(c.node.id, range.start - c.start)
     }
     for (const c of previous.closers) {
       if (visitedSet.has(c.node) || !isAttached(c.node, root)) continue
       const range = c.node.range
-      kept.closers.push({ node: c.node, tag: c.tag, start: range.start, end: range.end })
+      kept.closers.push(range.start === c.start && range.end === c.end
+        ? c : { ...c, start: range.start, end: range.end })
     }
     // A run belongs to its parent's children list: kept when the parent is
     // untouched, recomputed (in `fresh`) when the parent was visited, gone
@@ -1748,13 +1771,10 @@ export class SemanticAnalyzer {
       if (!visitedSet.has(run.parent) && isAttached(run.parent, root)) {
         const start = run.node.range.start
         const shift = start - run.start
-        kept.gradients.push({
-          parent: run.parent,
-          node: run.node,
+        kept.gradients.push(shift === 0 ? run : {
+          ...run,
           start,
-          item: shift === 0
-            ? run.item
-            : { ...run.item, range: { start: run.item.range.start + shift, end: run.item.range.end + shift } },
+          item: { ...run.item, range: { start: run.item.range.start + shift, end: run.item.range.end + shift } },
         })
         continue
       }
@@ -1774,7 +1794,7 @@ export class SemanticAnalyzer {
       closers: kept.closers.concat(fresh.closers).sort(byDocumentOrder),
       gradients: kept.gradients.concat(fresh.gradients),
     }
-    const maps = deriveMaps(candidates)
+    const maps = deriveMaps(candidates, snapshot)
 
     // ── 3. The diff: nodes outside the window whose entry changed ──
     const extra: RedNode[] = []
@@ -1786,6 +1806,7 @@ export class SemanticAnalyzer {
     }
     const old = snapshot.maps
     const diffIds = (a: ReadonlyMap<string, unknown>, b: ReadonlyMap<string, unknown>, same: (id: string, shift: number) => boolean): void => {
+      if (a === b) return
       const check = (id: string): void => {
         const node = keptById.get(id)
         if (node === undefined) return
@@ -2182,8 +2203,8 @@ export class SemanticAnalyzer {
       // siblings and of the empty tags at their edge facing it.
       neighbours: (node) => {
         const out: RedNode[] = []
-        for (let n = node.previousSibling; n; n = isBlockKind(n.kind as NodeKind) ? null : (n.children[n.children.length - 1] ?? null)) out.push(n)
-        for (let n = node.nextSibling; n; n = isBlockKind(n.kind as NodeKind) ? null : (n.children[0] ?? null)) out.push(n)
+        for (let n = node.previousSibling; n; n = isBlockKind(n.kind as NodeKind) ? null : (n.childAt(n.childCount - 1) ?? null)) out.push(n)
+        for (let n = node.nextSibling; n; n = isBlockKind(n.kind as NodeKind) ? null : (n.childAt(0) ?? null)) out.push(n)
         return out
       },
       validate: (node) => {
@@ -2191,7 +2212,7 @@ export class SemanticAnalyzer {
         // valued-but-empty test reads two lazy range getters and a Set — it
         // used to do all of that for nodes with children, whose answer was
         // already no.
-        if (node.children.length !== 0) return null
+        if (node.childCount !== 0) return null
         const kind = node.kind
         if (
           kind === 'text' ||

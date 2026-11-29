@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import { lineOf, linesOf, resolveLineId, isLineId } from '../Semantic/lines'
@@ -41,6 +41,18 @@ describe('lines — derived, not stored', () => {
     expect(lineOf(inBold)!.id).toBe(lineOf(bold)!.id)
     expect(lineOf(redRoot!.children[0].children[0])).toBeNull() // root paragraph text
     expect(lineOf(find(redRoot!, 'notice')!)).toBeNull()
+  })
+
+  it('finds a line in a wide container without requesting all its children', () => {
+    const padding = 'other line\n'.repeat(480)
+    const source = `[center]${padding}prefix [b]target[/b] suffix\n${padding}end[/center]`
+    const { redRoot } = parse(source)
+    const center = redRoot!.childAt(0)!
+    const leaf = redRoot!.findNodeAtOffset(source.indexOf('target'))!
+    const children = vi.spyOn(center, 'children', 'get')
+    const line = lineOf(leaf)!
+    expect(source.slice(line.start, line.end)).toBe('prefix [b]target[/b] suffix')
+    expect(children).not.toHaveBeenCalled()
   })
 
   it('a line id resolves back to the same line, and not once its first node begins no line', () => {

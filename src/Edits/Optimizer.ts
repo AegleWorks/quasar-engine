@@ -206,8 +206,25 @@ export function optimizeBBCodeFully(
   options: OptimizeOptions = {},
   maxPasses = 8,
 ): FixpointOptimizationResult {
-  const totals = new Map<string, RuleStat>()
   const passEdits: (readonly PlannedEdit[])[] = []
+  const result = optimizeToFixpoint(source, options, maxPasses, passEdits)
+  return { ...result, edits: composeEditPasses(source, passEdits) }
+}
+
+export type MinifiedBBCode = Omit<FixpointOptimizationResult, 'edits'>
+
+/** The same fixpoint for consumers that need text and statistics only. */
+export function minifyBBCode(source: string, options: OptimizeOptions = {}, maxPasses = 8): MinifiedBBCode {
+  return optimizeToFixpoint(source, options, maxPasses)
+}
+
+function optimizeToFixpoint(
+  source: string,
+  options: OptimizeOptions,
+  maxPasses: number,
+  passEdits?: (readonly PlannedEdit[])[],
+): MinifiedBBCode {
+  const totals = new Map<string, RuleStat>()
   let output = source
   let passes = 0
 
@@ -216,7 +233,7 @@ export function optimizeBBCodeFully(
     if (pass.edits.length === 0) break
     passes++
     output = pass.output
-    passEdits.push(pass.edits)
+    passEdits?.push(pass.edits)
     for (const stat of pass.stats) {
       const prev = totals.get(stat.ruleId)
       totals.set(stat.ruleId, prev
@@ -231,7 +248,6 @@ export function optimizeBBCodeFully(
   return {
     source,
     output,
-    edits: composeEditPasses(source, passEdits),
     savedChars: source.length - output.length,
     stats: [...totals.values()].sort((a, b) => b.savedChars - a.savedChars || a.ruleId.localeCompare(b.ruleId)),
     passes,

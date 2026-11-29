@@ -40,8 +40,12 @@
  */
 
 import { RedNode } from '../Syntax/RedNode'
+import type { GreenNode } from '../Syntax/GreenNode'
+import { isPlainBlock, isPlainDocument } from '../Syntax/PlainBlocks'
+import { getBlockWindow, getMountedBlockSplice, type BlockSplice, type BlockWindow } from '../Incremental/BlockSplice'
 import { HTMLRenderer } from './HTMLRenderer'
-import { morphHTML, morphElement } from './DOMMorpher'
+import { morphHTML, morphTemplateElement } from './DOMMorpher'
+import { patchEditableRun } from './EditableRunPatch'
 import { isNewlineNode } from './terminalLine'
 import type { TextChangeRange } from '../Incremental/ChangeTracker'
 
@@ -100,16 +104,6 @@ interface PatchRun {
   /** The run's first block, for content morphing. */
   node: RedNode
   /**
-   * Source offsets spanned by the run (first block's start to last block's
-   * end), accumulated from GREEN widths, never from red `range` reads — see
-   * `buildRuns`. Used by the windowed reconcile to locate the runs
-   * overlapping an edit by source position, which stays correct when the
-   * edit inserts or deletes blocks (index-based lookup would land on the
-   * wrong runs).
-   */
-  start: number
-  end: number
-  /**
    * Block-list indices spanned by the run (`blockTo` exclusive), used by the
    * windowed reconcile to locate runs by CHURN (block identity) instead of
    * source spans — spans would force a lazy-shift materialization on every
@@ -144,6 +138,12 @@ interface PatchCache {
   lastClass: Map<string, RunKind>
   /** Ordered runs from the previous patch — the 1:1 mirror of childNodes. */
   lastRuns: PatchRun[]
+  renderedRoot: GreenNode | null
+  renderedWindow?: BlockWindow
+  renderer: HTMLRenderer | null
+  sourceStart: number
+  plainRenderer: HTMLRenderer | null
+  idMode: typeof HTMLRenderer.idMode
 }
 
 const caches = new WeakMap<HTMLElement, PatchCache>()
@@ -207,6 +207,11 @@ function getCache(container: HTMLElement): PatchCache {
       lastHtml: new Map(),
       lastClass: new Map(),
       lastRuns: [],
+      renderedRoot: null,
+      renderer: null,
+      sourceStart: 0,
+      plainRenderer: null,
+      idMode: HTMLRenderer.idMode,
     }
     caches.set(container, cache)
   }
@@ -256,6 +261,9 @@ class ReshapedRunError extends Error {}
 
 /** Build a DOM node from an HTML fragment, decoding entities. */
 function nodeFromHtml(html: string): Node {
+  // Let the HTML parser handle markup, entities, line endings and malformed
+  // UTF-16. In Unicode mode the surrogate range matches only unpaired units.
+  if (html !== '' && !/[<&\r\0\uD800-\uDFFF]/u.test(html)) return document.createTextNode(html)
   const t = document.createElement('template')
   t.innerHTML = html
   if (t.content.childNodes.length !== 1) throw new ReshapedRunError()
@@ -324,6 +332,45 @@ function shouldMorphInPlace(
   )
 }
 
+const PLAIN_PARAGRAPH = /^<span(?: data-node-id="(n\d+)")? class="bb-paragraph">([^<&\r\0\uD800-\uDFFF]+)<\/span>$/u
+
+/**
+ * The renderer's plain paragraph is one text node. Check the live DOM too:
+ * interactive classes or changes made by the host still need a full morph.
+ */
+function patchPlainParagraph(element: Element, before: string, after: string): boolean {
+  const next = PLAIN_PARAGRAPH.exec(after)
+  if (next === null || next[0].length !== after.length) return false
+  const previous = PLAIN_PARAGRAPH.exec(before)
+  if (previous === null || (previous[1] === undefined) !== (next[1] === undefined)) return false
+  const text = element.firstChild
+  if (text === null || text !== element.lastChild || text.nodeType !== 3 || element.outerHTML !== before) return false
+
+  if (next[1] !== undefined && next[1] !== previous[1]) element.setAttribute('data-node-id', next[1])
+  if (text.nodeValue !== next[2]) text.nodeValue = next[2]
+  return true
+}
+
+function updateRunContent(container: HTMLElement, element: Node, run: PatchRun, renderer: HTMLRenderer, previous?: PatchRun): void {
+  if (element.nodeType === 1) {
+    const current = element as Element
+    if (shouldMorphInPlace(current, run)) {
+      if (previous?.node.kind === 'paragraph' && run.node.kind === 'paragraph' &&
+        patchPlainParagraph(current, previous.html, run.html)) return
+      if (previous && renderer.supportsEditableRunPatches() &&
+        patchEditableRun(container, current, previous.html, run.html)) return
+      const next = nodeFromHtml(run.html)
+      if (next.nodeType === 1 && (next as Element).tagName === current.tagName) {
+        morphTemplateElement(current, next as Element)
+      } else {
+        container.replaceChild(next, current)
+      }
+      return
+    }
+  }
+  container.replaceChild(nodeFromHtml(run.html), element)
+}
+
 /**
  * Hand each brand-new run the orphaned old run that held its slot, so the
  * reconcile morphs the old element instead of inserting a fresh one.
@@ -386,48 +433,213 @@ function adoptOrphanRuns(
   return pairs
 }
 
-/**
- * Group the block list into runs, using the per-block render info.
- *
- * Run spans are accumulated from GREEN widths, never from red `range` reads:
- * a mid-document edit displaces every block after it, and each displaced-but-
- * unchanged block carries a pending lazy shift (see `RedNode.setStart`) that
- * a range read would materialize — walking the whole displaced tail per
- * keystroke, the exact cost the lazy shift was introduced to remove. Green
- * widths are position-free and always current, and the partition invariant (a
- * block's accumulated width equals its materialized `range.start`; verified
- * on the 500 KB fixture across every edit shape) makes the accumulation exact.
- */
+/** Group the block list into the DOM runs described by its rendered output. */
 function buildRuns(
   blocks: readonly RedNode[],
   keys: string[],
   getHtml: (node: RedNode, key: string) => { html: string; kind: RunKind },
-  baseStart: number,
 ): PatchRun[] {
   const runs: PatchRun[] = []
   let textRun: PatchRun | null = null
-  let offset = baseStart
   for (let i = 0; i < blocks.length; i++) {
     const node = blocks[i]
     const key = keys[i]
-    const start = offset
-    offset += node.green.width
     const { html, kind } = getHtml(node, key)
     if (kind === 'none') continue
     if (kind === 'element') {
       textRun = null
-      runs.push({ key, kind, html, blockKeys: [key], node, start, end: offset, blockFrom: i, blockTo: i + 1 })
+      runs.push({ key, kind, html, blockKeys: [key], node, blockFrom: i, blockTo: i + 1 })
     } else if (textRun) {
       textRun.html += html
       textRun.blockKeys.push(key)
-      textRun.end = offset
       textRun.blockTo = i + 1
     } else {
-      textRun = { key, kind, html, blockKeys: [key], node, start, end: offset, blockFrom: i, blockTo: i + 1 }
+      textRun = { key, kind, html, blockKeys: [key], node, blockFrom: i, blockTo: i + 1 }
       runs.push(textRun)
     }
   }
   return runs
+}
+
+function firstRun(runs: readonly PatchRun[], matches: (run: PatchRun) => boolean): number {
+  let lo = 0
+  let hi = runs.length
+  while (lo < hi) {
+    const middle = lo + Math.floor((hi - lo) / 2)
+    if (matches(runs[middle])) hi = middle
+    else lo = middle + 1
+  }
+  return lo
+}
+
+function recordSnapshot(cache: PatchCache, root: RedNode, renderer: HTMLRenderer): void {
+  cache.renderedRoot = root.green
+  cache.renderedWindow = getBlockWindow(root)
+  cache.renderer = renderer
+  cache.sourceStart = root.range.start + root.green.leadingWidth
+  cache.idMode = HTMLRenderer.idMode
+  const window = cache.renderedWindow
+  const count = window ? window.to - window.from : root.childCount
+  cache.plainRenderer = root.kind === 'document' && (window || count >= MIN_WINDOWED_BLOCKS) &&
+    cache.lastRuns.length === count && renderer.supportsPlainBlockSplices() &&
+    isPlainDocument(root.green)
+    ? renderer : null
+}
+
+function updateSparseRun(cache: PatchCache, before: PatchRun, after: PatchRun): void {
+  if (before.key !== after.key) {
+    cache.lastNode.delete(before.key)
+    cache.lastHtml.delete(before.key)
+    cache.lastClass.delete(before.key)
+    cache.lastKeySet.delete(before.key)
+  }
+  cache.lastRuns[after.blockFrom] = after
+  cache.lastKeys[after.blockFrom] = after.key
+  cache.lastNode.set(after.key, after.node)
+  cache.lastHtml.set(after.key, after.html)
+  cache.lastClass.set(after.key, 'element')
+  cache.lastKeySet.add(after.key)
+}
+
+/** Reconcile a literal line edit without rendering its alignment block in full. */
+function patchEditedLines(
+  container: HTMLElement, root: RedNode, renderer: HTMLRenderer, cache: PatchCache, splice: BlockSplice,
+): PatchBlocksStats | null {
+  const window = getBlockWindow(root)
+  const count = window ? window.to - window.from : root.childCount
+  if (!splice.children || cache.renderer !== renderer || cache.idMode !== HTMLRenderer.idMode ||
+    count !== cache.lastRuns.length || splice.newTo !== splice.from + 1) return null
+  const i = splice.from
+  const index = i + (window?.from ?? 0)
+  const oldNode = cache.renderedRoot?.childAt(index)
+  const node = root.childAt(index)
+  const before = cache.lastRuns[i]
+  const element = container.childNodes[i]
+  if (!oldNode || !node || oldNode.kind !== node.kind || element?.nodeType !== 1 ||
+    before?.kind !== 'element' || before.blockFrom !== i || before.blockTo !== i + 1) return null
+  const oldLines = getBlockWindow(before.node)
+  const newLines = getBlockWindow(node)
+  if (oldLines?.from !== newLines?.from || oldLines?.to !== newLines?.to ||
+    (newLines && splice.children.oldTo !== splice.children.newTo)) return null
+
+  const fragment = renderer.renderEditedLines(node, oldNode, before.html, before.key, splice.children)
+  if (fragment === null || !patchEditableRun(container, element as Element, before.html, fragment.html, fragment)) return null
+  const key = blockKey(node, i)
+  updateSparseRun(cache, before, { ...before, node, key, html: fragment.html, blockKeys: [key] })
+  cache.renderedRoot = root.green
+  cache.renderedWindow = window
+  return { mode: 'blocks', total: count, patched: 1, windowed: true }
+}
+
+/** Replace a verified interval of independent element runs, leaving its DOM anchors intact. */
+function splicePlainRuns(
+  container: HTMLElement, root: RedNode, renderer: HTMLRenderer, cache: PatchCache,
+  splice: BlockSplice, firstChild: number, count: number,
+): PatchBlocksStats | null {
+  if (!isPlainDocument(root.green) || splice.newTo - splice.from > 8192) return null
+  let { from, oldTo, newTo } = splice
+  const children = root.sliceChildren(firstChild + from, firstChild + newTo)
+  const start = from
+  // The parser can include unchanged seams in its window. Keep their live nodes.
+  while (from < oldTo && from < newTo && cache.lastRuns[from].node === children[from - start]) from++
+  while (oldTo > from && newTo > from && cache.lastRuns[oldTo - 1].node === children[newTo - start - 1]) {
+    oldTo--
+    newTo--
+  }
+
+  const removed = cache.lastRuns.slice(from, oldTo)
+  const removedKeys = new Set(removed.map(run => run.key))
+  const replacement: PatchRun[] = []
+  let html = ''
+  for (let i = from; i < newTo; i++) {
+    const node = children[i - start]
+    const key = blockKey(node, i)
+    if (cache.lastNode.has(key) && !removedKeys.has(key)) return null
+    const markup = renderer.render(node)
+    if (classifyHtml(markup) !== 'element') return null
+    replacement.push({ key, node, html: markup, kind: 'element', blockFrom: i, blockTo: i + 1, blockKeys: [key] })
+    html += markup
+  }
+  const template = container.ownerDocument.createElement('template')
+  template.innerHTML = html
+  if (!domMirrorsRuns(template.content, replacement)) return null
+
+  const after = container.childNodes[oldTo] ?? null
+  let cursor: ChildNode | null = container.childNodes[from] ?? null
+  while (cursor !== after && cursor !== null) {
+    const next: ChildNode | null = cursor.nextSibling
+    container.removeChild(cursor)
+    cursor = next
+  }
+  container.insertBefore(template.content, after)
+  if (container.childNodes.length !== count) throw new ReshapedRunError()
+
+  for (const { key } of removed) {
+    cache.lastNode.delete(key)
+    cache.lastHtml.delete(key)
+    cache.lastClass.delete(key)
+    cache.lastKeySet.delete(key)
+  }
+  cache.lastRuns.splice(from, oldTo - from, ...replacement)
+  cache.lastKeys.splice(from, oldTo - from, ...replacement.map(run => run.key))
+  for (const run of replacement) {
+    cache.lastNode.set(run.key, run.node)
+    cache.lastHtml.set(run.key, run.html)
+    cache.lastClass.set(run.key, 'element')
+    cache.lastKeySet.add(run.key)
+  }
+  for (let i = newTo; i < count; i++) {
+    const run = cache.lastRuns[i]
+    run.blockFrom = i
+    run.blockTo = i + 1
+  }
+  cache.renderedRoot = root.green
+  cache.renderedWindow = getBlockWindow(root)
+  return { mode: 'blocks', total: count, patched: replacement.length + removed.length, windowed: true }
+}
+
+/** Apply an exact parser splice in an independently rendered document. */
+function patchPlainBlocks(
+  container: HTMLElement,
+  root: RedNode,
+  renderer: HTMLRenderer,
+  cache: PatchCache,
+  splice: BlockSplice,
+): PatchBlocksStats | null {
+  const window = getBlockWindow(root)
+  const count = window ? window.to - window.from : root.childCount
+  if (cache.plainRenderer !== renderer || cache.idMode !== HTMLRenderer.idMode ||
+    !renderer.supportsPlainBlockSplices() || count !== cache.lastRuns.length + splice.newTo - splice.oldTo ||
+    (window !== undefined && !isPlainDocument(root.green))) return null
+  if (splice.oldTo !== splice.newTo) return splicePlainRuns(container, root, renderer, cache, splice, window?.from ?? 0, count)
+  if (splice.newTo - splice.from > 16) return null
+
+  const updates: Array<{ before: PatchRun; after: PatchRun; element: Node }> = []
+  for (let i = splice.from; i < splice.newTo; i++) {
+    const node = root.childAt(i + (window?.from ?? 0))!
+    const before = cache.lastRuns[i]
+    const element = container.childNodes[i]
+    if (!element || element.nodeType !== 1 || before.kind !== 'element' ||
+      before.blockFrom !== i || before.blockTo !== i + 1 ||
+      before.node.kind !== node.kind || !isPlainBlock(node.green)) return null
+    if (before.node === node) continue
+    const key = blockKey(node, i)
+    const html = renderer.render(node)
+    if (classifyHtml(html) !== 'element') return null
+    updates.push({ before, after: { ...before, node, key, html, blockKeys: [key] }, element })
+  }
+
+  let patched = 0
+  for (const { before, after, element } of updates) {
+    if (before.html !== after.html) {
+      updateRunContent(container, element, after, renderer, before)
+      patched++
+    }
+    updateSparseRun(cache, before, after)
+  }
+  cache.renderedRoot = root.green
+  cache.renderedWindow = window
+  return { mode: 'blocks', total: count, patched, windowed: true }
 }
 
 /** Full rebuild of the container from the whole tree. */
@@ -458,10 +670,11 @@ function fullRebuild(
   cache.lastRuns = buildRuns(blocks, keys, (node, key) => ({
     html: cache.lastHtml.get(key)!,
     kind: cache.lastClass.get(key)!,
-  }), rootNode.range.start + rootNode.green.leadingWidth)
+  }))
   // A run list the DOM does not mirror is no base to patch from: forget it, so
   // the desync guard sends the next patch here again.
   if (!domMirrorsRuns(container, cache.lastRuns)) cache.lastRuns = []
+  recordSnapshot(cache, rootNode, renderer)
   return { mode: 'full', total: blocks.length, patched: blocks.length }
 }
 
@@ -476,7 +689,7 @@ function fullRebuild(
  * as unchanged forever. So each slot is checked for its kind and tag, and each
  * text run for its exact text. O(runs), and text runs are a few characters.
  */
-function domMirrorsRuns(container: HTMLElement, runs: readonly PatchRun[]): boolean {
+function domMirrorsRuns(container: ParentNode, runs: readonly PatchRun[]): boolean {
   const nodes = container.childNodes
   if (nodes.length !== runs.length) return false
   for (let i = 0; i < runs.length; i++) {
@@ -558,7 +771,7 @@ function reconcileKeyed(
       cache.lastNode.set(key, node)
       cache.lastClass.set(key, kind)
       return { html, kind }
-    }, rootNode.range.start + rootNode.green.leadingWidth)
+    })
 
     // ── Pre-pass: drop DOM nodes whose run no longer exists. ──────────────
     // A run whose key vanished (its block was replaced by a new id — e.g.
@@ -631,24 +844,7 @@ function reconcileKeyed(
         continue
       }
 
-      if (element.nodeType === 1 && shouldMorphInPlace(element as Element, run)) {
-        // Element with a matching tag: morph its attributes and children in
-        // place via morphElement, preserving the element identity and runtime state
-        // (such as an open <details>, its <summary> and title, or media playback).
-        // Tag mismatch (kind change at a stable slot) or wrapper kinds
-        // (code/svg/imagemap) go the replace path below.
-        const newEl = nodeFromHtml(run.html)
-        if (newEl && newEl.nodeType === 1 && (newEl as Element).tagName === (element as Element).tagName) {
-          morphElement(element as Element, newEl as Element)
-        } else {
-          container.replaceChild(newEl, element)
-        }
-      } else {
-        // Text run, an element leaf (img/video/audio/<br>), a kind whose tag
-        // changed, or a wrapper renderer kind: the node's own structure must
-        // change — replace outright.
-        container.replaceChild(nodeFromHtml(run.html), element)
-      }
+      updateRunContent(container, element, run, renderer, prev)
       patched++
     }
   } catch (err) {
@@ -684,6 +880,7 @@ function reconcileKeyed(
 
   cache.lastKeys = keys
   cache.lastRuns = runs
+  recordSnapshot(cache, rootNode, renderer)
   return { mode: 'blocks', total: keys.length, patched }
 }
 
@@ -817,7 +1014,7 @@ function reconcileWindowed(
       cache.lastNode.set(key, node)
       cache.lastClass.set(key, kind)
       return { html, kind }
-    }, rootNode.range.start + rootNode.green.leadingWidth)
+    })
   } catch (err) {
     options.onError?.(err)
     return null
@@ -841,21 +1038,15 @@ function reconcileWindowed(
   // the edited region. Using `endOld` (old coordinates) keeps the boundary
   // correct under insertions/deletions: a deleted region spans old runs the
   // new tree no longer has, and only the old span can see them.
-  let foundStart = false
-  let oldFrom = 0
-  let oldTo = oldRuns.length
-  for (let i = 0; i < oldRuns.length; i++) {
-    const run = oldRuns[i]
-    if (!foundStart && run.end >= change.start) {
-      foundStart = true
-      oldFrom = i
-    }
-    if (run.start >= change.endOld) {
-      oldTo = i
-      break
-    }
-  }
-  if (!foundStart) oldFrom = 0
+  const previous = cache.renderedRoot
+  if (previous === null) return null
+  const mountedFrom = cache.renderedWindow?.from ?? 0
+  const oldToAtEdit = firstRun(oldRuns, run =>
+    cache.sourceStart + previous.childStartOffset(mountedFrom + run.blockFrom) >= change.endOld)
+  const oldFromAtEdit = firstRun(oldRuns, run =>
+    cache.sourceStart + previous.childStartOffset(mountedFrom + run.blockTo) >= change.start)
+  let oldFrom = oldFromAtEdit <= oldToAtEdit && oldFromAtEdit < oldRuns.length ? oldFromAtEdit : 0
+  let oldTo = oldToAtEdit
   // Margins: the previous run (run-boundary merges) and the parser's widened
   // tail (last+2 blocks — re-parsed, so their old nodes are orphans).
   if (oldFrom > 0) oldFrom -= 1
@@ -1092,16 +1283,7 @@ function reconcileWindowed(
         continue
       }
 
-      if (element.nodeType === 1 && shouldMorphInPlace(element as Element, run)) {
-        const newEl = nodeFromHtml(run.html)
-        if (newEl && newEl.nodeType === 1 && (newEl as Element).tagName === (element as Element).tagName) {
-          morphElement(element as Element, newEl as Element)
-        } else {
-          container.replaceChild(newEl, element)
-        }
-      } else {
-        container.replaceChild(nodeFromHtml(run.html), element)
-      }
+      updateRunContent(container, element, run, renderer, prev)
       patched++
     }
 
@@ -1119,6 +1301,7 @@ function reconcileWindowed(
       tail = next
     }
     dbg('tail-safety: removed', tailCount)
+    if (container.childNodes.length !== runs.length) return fullRebuild(container, rootNode, renderer, cache)
   } catch (err) {
     // The walk may have written part of the window already, so the DOM no
     // longer mirrors `lastRuns`: the keyed fallback cannot run on it.
@@ -1148,6 +1331,7 @@ function reconcileWindowed(
 
   cache.lastKeys = keys
   cache.lastRuns = runs
+  recordSnapshot(cache, rootNode, renderer)
   return { mode: 'blocks', total: keys.length, patched, windowed: true }
 }
 
@@ -1174,6 +1358,10 @@ export function patchBlocksInto(
     cache.lastKeys = []
     cache.lastKeySet = new Set()
     cache.lastRuns = []
+    cache.renderedRoot = null
+    cache.renderedWindow = undefined
+    cache.renderer = null
+    cache.plainRenderer = null
     return { mode: 'full', total: 0, patched: 0 }
   }
 
@@ -1197,7 +1385,29 @@ export function patchBlocksInto(
       ? options.change ?? undefined
       : (rootNode as RedNode & { __changeRange?: TextChangeRange | null }).__changeRange ?? undefined
   if (change) {
-    const windowed = reconcileWindowed(container, rootNode, change, renderer, cache, options)
+    const mounted = getBlockWindow(rootNode)
+    const splice = getMountedBlockSplice(rootNode, cache.renderedRoot, cache.renderedWindow)
+    if (splice) {
+      try {
+        const lines = patchEditedLines(container, rootNode, renderer, cache, splice)
+        if (lines !== null) {
+          bpTrace({ why: 'line-splice' })
+          return lines
+        }
+        if (mounted || rootNode.childCount >= (options.minWindowedBlocks ?? MIN_WINDOWED_BLOCKS)) {
+          const local = patchPlainBlocks(container, rootNode, renderer, cache, splice)
+          if (local !== null) {
+            bpTrace({ why: 'block-splice' })
+            return local
+          }
+        }
+      } catch (err) {
+        if (!(err instanceof ReshapedRunError)) options.onError?.(err)
+        return fullRebuild(container, rootNode, renderer, cache)
+      }
+    }
+    const sameWindow = mounted?.from === cache.renderedWindow?.from && mounted?.to === cache.renderedWindow?.to
+    const windowed = sameWindow ? reconcileWindowed(container, rootNode, change, renderer, cache, options) : null
     if (windowed) {
       bpTrace({ why: windowed.windowed ? 'windowed' : 'reshaped' })
       return windowed
