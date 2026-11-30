@@ -20,6 +20,8 @@ import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import { morphHTML } from '../Visitors/DOMMorpher'
 import { patchBlocksInto } from '../Visitors/BlockPatcher'
 import { patchEditableRun } from '../Visitors/EditableRunPatch'
+import { getBlockSplice, registerBlockWindow } from '../Incremental/BlockSplice'
+import { findPreviewTextLeaf } from '../Visitors/PreviewTextLeaves'
 
 const renderer = new HTMLRenderer()
 
@@ -61,6 +63,74 @@ function padded(prefix: string, n = 240): string {
 }
 
 describe('patchBlocksInto — windowed path (model-attached change range)', () => {
+  it('applies an exact UTF-16 delta to the existing marked text node', () => {
+    const paragraph = 'A literal paragraph with editing text.\n\n'
+    const model = new BBCodeDocumentModel({ source: paragraph.repeat(100) + 'tail', autoAnalyze: false })
+    const renderer = new HTMLRenderer({ lineHandles: true, textLeafIds: true })
+    const el = document.createElement('div')
+    patchBlocksInto(el, model.redRoot, { renderer })
+    const block = el.children[150]
+    const marker = block.firstElementChild!
+    const text = marker.firstChild
+    const start = paragraph.length * 50 + 5
+    for (const insert of ['⚡', 'xy', '']) {
+      const previous = model.greenRoot
+      const oldId = marker.getAttribute('data-bb-leaf')!
+      expect(findPreviewTextLeaf(el, oldId)).toBe(marker)
+      model.applyChange({ start, end: start + 1, text: insert })
+      expect(getBlockSplice(model.redRoot!, previous)?.paragraphText).toEqual({ start: 5, end: 6, text: insert })
+      expect(patchBlocksInto(el, model.redRoot, { renderer })).toMatchObject({ windowed: true, patched: 1 })
+      expect(el.children[150]).toBe(block)
+      expect(marker.firstChild).toBe(text)
+      expect(findPreviewTextLeaf(el, marker.getAttribute('data-bb-leaf')!)).toBe(marker)
+      expect(el.innerHTML).toBe(renderer.render(model.redRoot!))
+    }
+
+    const selection = document.createRange()
+    selection.setStart(marker.firstChild!, 6)
+    selection.collapse(true)
+    model.applyChange({ start, end: start + 2, text: model.source.slice(start, start + 2) })
+    patchBlocksInto(el, model.redRoot, { renderer })
+    expect(selection.startContainer).toBe(text)
+    expect(selection.startOffset).toBe(6)
+
+    // HTML entities and syntax still take the general renderer and parser.
+    for (const insert of ['&<>', '[b]tag[/b]']) {
+      model.applyChange({ start, end: start, text: insert })
+      patchBlocksInto(el, model.redRoot, { renderer })
+      expect(el.innerHTML).toBe(renderer.render(model.redRoot!))
+      const fresh = new BBCodeDocumentModel({ source: model.source, incremental: false, autoAnalyze: false })
+      expect(stripIds(new HTMLRenderer().render(model.redRoot!))).toBe(stripIds(new HTMLRenderer().render(fresh.redRoot!)))
+    }
+  })
+
+  it('keeps the same mounted DOM through skipped versions with edits on both sides of the window', () => {
+    const paragraph = 'Literal text on a line with several words.\n\n'
+    const model = new BBCodeDocumentModel({ source: paragraph.repeat(140) + 'tail', autoAnalyze: false })
+    const renderer = new HTMLRenderer({ lineHandles: true, textLeafIds: true })
+    const el = document.createElement('div')
+    const project = () => {
+      const root = model.redRoot!
+      const slice = Object.create(root, { children: { value: root.sliceChildren(120, 180) }, childAt: { value: root.childAt.bind(root) } })
+      registerBlockWindow(slice, root, 120, 180)
+      return slice
+    }
+    patchBlocksInto(el, project(), { renderer })
+    const before = el.innerHTML
+    const first = el.firstChild
+    for (const offset of [paragraph.length * 110 + 5, paragraph.length * 20 + 5]) {
+      model.applyChange({ start: offset, end: offset + 1, text: 'xx' })
+    }
+    expect(patchBlocksInto(el, project(), { renderer })).toMatchObject({ windowed: true, patched: 0 })
+    expect(el.innerHTML).toBe(before)
+    expect(el.firstChild).toBe(first)
+    // The edit to the left grew the source by one code unit.
+    const offset = paragraph.length * 50 + 1 + 5
+    model.applyChange({ start: offset, end: offset + 1, text: 'Y' })
+    expect(patchBlocksInto(el, project(), { renderer })).toMatchObject({ windowed: true, patched: 1 })
+    expect(el.innerHTML).toBe(renderer.render(project()))
+  })
+
   it('splices a large paste and deletion without duplicating the DOM suffix', () => {
     const paragraph = 'A plain paragraph with several words inside.\n\n'
     const source = paragraph.repeat(350) + 'tail'
@@ -113,9 +183,9 @@ describe('patchBlocksInto — windowed path (model-attached change range)', () =
     }
   })
 
-  it('renders only the parser splice inside a wide alignment block', () => {
+  it.each(['center', 'quote'])('renders only the parser splice inside a wide %s', tag => {
     const lines = Array.from({ length: 480 }, (_, i) => `Line ${i} has plain editing text.`)
-    const source = `[center]${lines.join('\n')}[/center]`
+    const source = `[${tag}]${lines.join('\n')}[/${tag}]`
     const model = new BBCodeDocumentModel({ source, autoAnalyze: false })
     const renderer = new HTMLRenderer({ lineHandles: true, textLeafIds: true })
     const el = document.createElement('div')
@@ -137,7 +207,32 @@ describe('patchBlocksInto — windowed path (model-attached change range)', () =
       expect(block.lastElementChild).toBe(last)
     }
     model.applyChange({ start: offset, end: offset, text: '[b]Markup[/b]' })
-    expect(patchBlocksInto(el, model.redRoot, { renderer }).windowed).toBeUndefined()
+    expect(patchBlocksInto(el, model.redRoot, { renderer })).toMatchObject({ windowed: true, patched: 1 })
+    expect(el.innerHTML).toBe(renderer.render(model.redRoot!))
+    expect(block.firstElementChild).toBe(first)
+    expect(block.lastElementChild).toBe(last)
+  })
+
+  it('keeps the untouched DOM leaves of a wide bracket paragraph', () => {
+    const source = '[[]'.repeat(3000)
+    const model = new BBCodeDocumentModel({ source, autoAnalyze: false })
+    const renderer = new HTMLRenderer({ lineHandles: true, textLeafIds: true })
+    const el = document.createElement('div')
+    patchBlocksInto(el, model.redRoot, { renderer })
+    const block = el.firstElementChild!
+    const first = block.firstChild
+    const last = block.lastChild
+    let width = source.length
+    for (let i = 0; i < 7; i++) {
+      const at = Math.floor(width++ / 2) + i
+      model.applyChange({ start: at, end: at, text: 'q' })
+      expect(patchBlocksInto(el, model.redRoot, { renderer })).toMatchObject({ windowed: true, patched: 1 })
+      expect(el.innerHTML).toBe(renderer.render(model.redRoot!))
+      expect(block.firstChild).toBe(first)
+      expect(block.lastChild).toBe(last)
+    }
+    model.applyChange({ start: 0, end: 0, text: '[b]' })
+    patchBlocksInto(el, model.redRoot, { renderer })
     expect(el.innerHTML).toBe(renderer.render(model.redRoot!))
   })
 
@@ -152,7 +247,7 @@ describe('patchBlocksInto — windowed path (model-attached change range)', () =
     try {
       patchBlocksInto(el, model.redRoot!, WIN_OPTS)
       const unchanged = el.lastChild
-      model.applyChange({ start: 8, end: 8, text: 'long ' })
+      model.applyChange({ start: 8, end: 8, text: '&amp ' })
       patchBlocksInto(el, model.redRoot!, WIN_OPTS)
       expect(trace.__BP_LAST__?.why).toBe('block-splice')
       expect(el.lastChild).toBe(unchanged)

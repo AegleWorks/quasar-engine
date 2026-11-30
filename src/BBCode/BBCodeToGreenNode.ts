@@ -17,7 +17,11 @@
 
 import { parseEffectParams } from '../Utils/EffectMath'
 import { GreenNode, greenNode, greenLeaf } from '../Syntax/GreenNode'
-import { buildRedSumTree, reconcileRedSumTree } from '../Syntax/ChildSumTree'
+import { buildRedSumTree, deferRedSum, reconcileRedSumTree } from '../Syntax/ChildSumTree'
+import { isPagedBBCode } from './BBCodePages'
+import { frameIndex, isDeferredFrameSpine } from './FrameCheckpoints'
+import type { GreenSumLeaf } from '../Syntax/ChildSumTree'
+import { getExactGreenSplice } from '../Incremental/BlockSplice'
 import { RedNode, NO_METADATA } from '../Syntax/RedNode'
 import { RedNodeStore } from '../Syntax/RedNodeStore'
 import type { NodeKind } from '../Types/core'
@@ -753,7 +757,7 @@ export function greenToRedNode(
 
   const greenSum = green.sumTree
   if (greenSum !== null) {
-    const redSum = buildRedSumTree(
+    const redSum = isPagedBBCode(green) || frameIndex(green)?.points ? deferRedSum(greenSum, buildGreenChild) : buildRedSumTree(
       greenSum,
       start + green.leadingWidth,
       red,
@@ -816,6 +820,8 @@ export function greenToRedNode(
  * to the new one by construction. Off by default, so the incremental path
  * keeps its pure reference compare.
  */
+const pendingFrameReuse = new WeakMap<RedNode, RedNode>()
+
 export function greenToRedNodeReusing(
   green: GreenNode,
   oldRed: RedNode,
@@ -843,6 +849,21 @@ export function greenToRedNodeReusing(
 
   attachTitleNodes(red, green, start)
 
+  if (!structural && isDeferredFrameSpine(green) && oldRed.childCount === 1) {
+    const base = pendingFrameReuse.get(oldRed) ?? oldRed
+    const tree = green.sumTree as GreenSumLeaf
+    pendingFrameReuse.set(red, base)
+    red.initSumTree({
+      height: 0, green: tree, items: new Array(1),
+      build: (child, offset) => {
+        pendingFrameReuse.delete(red)
+        return greenToRedNodeReusing(child, base.childAt(0)!, offset)
+      },
+    })
+    if (stats) stats.adopted++
+    return red
+  }
+
   // Persistent SumTree O(log N) reconciliation path for wide nodes:
   // shares untouched B-Tree subtrees by reference in O(1), touching only ~3
   // internal nodes + 1 leaf (<=64 children) regardless of document size.
@@ -854,9 +875,10 @@ export function greenToRedNodeReusing(
       oldRedSum,
       start + green.leadingWidth,
       red,
-      (g, off) => greenToRedNode(g, red, undefined, off),
+      buildGreenChild,
       (g, old, off) => greenToRedNodeReusing(g, old, off, stats, false),
       stats,
+      getExactGreenSplice(green, oldRed.green),
     )
     red.initSumTree(nextRedSum)
     return red
@@ -979,6 +1001,10 @@ export function greenToRedNodeReusing(
 
   red.initChildren(kids)
   return red
+}
+
+function buildGreenChild(green: GreenNode, offset: number, parent: RedNode): RedNode {
+  return greenToRedNode(green, parent, undefined, offset)
 }
 
 /** Reference equality, or subtree equality when `structural`. */

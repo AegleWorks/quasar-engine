@@ -56,6 +56,14 @@ export type BBCodeToken =
   | BBCodeTextToken
   | BBCodeNewlineToken
 
+const rawTokens = new WeakSet<BBCodeToken>()
+export function isRawBBCodeToken(token: BBCodeToken): boolean { return rawTokens.has(token) }
+
+function markRaw<T extends BBCodeToken>(token: T): T {
+  rawTokens.add(token)
+  return token
+}
+
 // ─── Raw blocks ────────────────────────────────────────────────
 
 /**
@@ -171,6 +179,8 @@ export interface ScanBBCodeOptions {
    * or passing `'quasar'`, keeps today's unconditional raw-block behavior.
    */
   pairing?: 'quasar' | 'osu'
+  /** Resolve balanced brackets against the document when scanning a slice. */
+  matchingBracket?: (from: number) => number
 }
 
 /**
@@ -382,9 +392,15 @@ export function createBBCodeScanner(source: string, options?: ScanBBCodeOptions)
 
       // ── Potential tag: [...] ───────────────────────────────────
       if (ch === CHAR_BRACKET_OPEN) {
+        const next = source.charCodeAt(pos + 1)
+        if (next !== CHAR_SLASH && !isNameChar(next)) {
+          tokens.push({ kind: 'text', value: '[', start: pos, end: pos + 1 })
+          pos++
+          continue
+        }
         // ── Closing tags: [/tag] ──────────────────────────────
         // Simple ] find is sufficient since close tags never nest.
-        if (pos + 1 < length && source.charCodeAt(pos + 1) === CHAR_SLASH) {
+        if (next === CHAR_SLASH) {
           const closeBracket = noCloseBracketRemains ? -1 : source.indexOf(']', pos)
           if (closeBracket === -1) noCloseBracketRemains = true
           if (closeBracket !== -1) {
@@ -421,7 +437,7 @@ export function createBBCodeScanner(source: string, options?: ScanBBCodeOptions)
         // answer wins even when the balanced scan gives up, which is exactly
         // the `[url=https://x[/url]T[/url]` shape.
         const flatClose = options?.pairing === 'osu' && osuFlatAttrStart(source, pos) ? source.indexOf(']', pos) : -1
-        const closeBracket = flatClose !== -1 ? flatClose : findMatchingBracket(pos)
+        const closeBracket = flatClose !== -1 ? flatClose : (options?.matchingBracket ?? findMatchingBracket)(pos)
 
         // No matching closing bracket → lone '[' = plain text
         if (closeBracket === -1) {
@@ -511,19 +527,19 @@ export function createBBCodeScanner(source: string, options?: ScanBBCodeOptions)
 
               if (isolate) {
                 if (closeIdx > pos) {
-                  tokens.push({
+                  tokens.push(markRaw({
                     kind: 'text',
                     value: source.slice(pos, closeIdx),
                     start: pos,
                     end: closeIdx,
-                  })
+                  }))
                 }
-                tokens.push({
+                tokens.push(markRaw({
                   kind: 'close',
                   tag: tagName,
                   start: closeIdx,
                   end: closeIdx + endTag.length,
-                })
+                }))
                 pos = closeIdx + endTag.length
               } else if (!isOsu) {
                 // Unclosed raw block consumes the rest of the document — only
@@ -538,12 +554,12 @@ export function createBBCodeScanner(source: string, options?: ScanBBCodeOptions)
                 // measured behaviour: `[code]a[b]y[/b]` → `[code]a<strong>y
                 // </strong>` (the unclosed opener protects nothing).
                 if (pos < length) {
-                  tokens.push({
+                  tokens.push(markRaw({
                     kind: 'text',
                     value: source.slice(pos),
                     start: pos,
                     end: length,
-                  })
+                  }))
                   pos = length
                 }
               }

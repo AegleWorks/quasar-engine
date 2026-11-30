@@ -35,6 +35,8 @@ export interface GreenSumLeaf {
   readonly height: 0
   readonly count: number
   readonly width: number
+  /** Number of newline leaves, or -1 when visual blocks can also split chunks. */
+  readonly lineBreaks: number
   readonly items: readonly GreenNode[]
 }
 
@@ -42,25 +44,40 @@ export interface GreenSumBranch {
   readonly height: number // >= 1
   readonly count: number
   readonly width: number
+  readonly lineBreaks: number
   readonly children: readonly GreenSumNode[]
 }
 
 export type GreenSumNode = GreenSumLeaf | GreenSumBranch
 
+function lineBreaksFor(node: GreenNode): number {
+  if (node.kind === 'spacing' || node.kind === 'empty_line') return 1
+  return node.kind === 'paragraph' || node.kind === 'text' ? 0 : -1
+}
+
 function makeGreenLeaf(items: readonly GreenNode[]): GreenSumLeaf {
   let width = 0
-  for (let i = 0; i < items.length; i++) width += items[i].width
-  return { height: 0, count: items.length, width, items }
+  let lineBreaks = 0
+  for (let i = 0; i < items.length; i++) {
+    width += items[i].width
+    if (lineBreaks >= 0) {
+      const lines = lineBreaksFor(items[i])
+      lineBreaks = lines < 0 ? -1 : lineBreaks + lines
+    }
+  }
+  return { height: 0, count: items.length, width, lineBreaks, items }
 }
 
 function makeGreenBranch(height: number, children: readonly GreenSumNode[]): GreenSumBranch {
   let count = 0
   let width = 0
+  let lineBreaks = 0
   for (let i = 0; i < children.length; i++) {
     count += children[i].count
     width += children[i].width
+    if (lineBreaks >= 0) lineBreaks = children[i].lineBreaks < 0 ? -1 : lineBreaks + children[i].lineBreaks
   }
-  return { height, count, width, children }
+  return { height, count, width, lineBreaks, children }
 }
 
 /** Build a balanced persistent `GreenSumNode` from a flat array in O(N). */
@@ -230,7 +247,11 @@ export function greenSumReplaceAt(
     const next = old.slice()
     const delta = replacement.width - old[index].width
     next[index] = replacement
-    return { height: 0, count: root.count, width: root.width + delta, items: next }
+    const lines = lineBreaksFor(replacement)
+    const previous = lineBreaksFor(old[index])
+    if (previous < 0 && lines >= 0) return makeGreenLeaf(next)
+    return { height: 0, count: root.count, width: root.width + delta, items: next,
+      lineBreaks: root.lineBreaks < 0 || lines < 0 ? -1 : root.lineBreaks + lines - previous }
   }
   const oldKids = (root as GreenSumBranch).children
   let idx = index
@@ -240,10 +261,12 @@ export function greenSumReplaceAt(
       const updated = greenSumReplaceAt(c, idx, replacement)
       const nextKids = oldKids.slice()
       nextKids[i] = updated
+      if (c.lineBreaks < 0 && updated.lineBreaks >= 0) return makeGreenBranch(root.height, nextKids)
       return {
         height: root.height,
         count: root.count,
         width: root.width + (updated.width - c.width),
+        lineBreaks: root.lineBreaks < 0 || updated.lineBreaks < 0 ? -1 : root.lineBreaks + updated.lineBreaks - c.lineBreaks,
         children: nextKids,
       }
     }
@@ -396,12 +419,73 @@ export function greenSumSplice(
   return top
 }
 
+function cutGreenTree(tree: GreenSumNode, index: number): [GreenSumNode | null, GreenSumNode | null] {
+  if (index <= 0) return [null, tree]
+  if (index >= tree.count) return [tree, null]
+  if ('items' in tree) return [makeGreenLeaf(tree.items.slice(0, index)), makeGreenLeaf(tree.items.slice(index))]
+  const { children } = tree
+  let i = 0
+  while (index > children[i].count) index -= children[i++].count
+  const [left, right] = cutGreenTree(children[i], index)
+  const before = children.slice(0, i)
+  const after = children.slice(i + 1)
+  if (left) before.push(left)
+  if (right) after.unshift(right)
+  return [before.length ? makeGreenBranch(tree.height, before) : null, after.length ? makeGreenBranch(tree.height, after) : null]
+}
+
+/** Join at compatible heights, copying only the two meeting spines. */
+function joinGreenTrees(left: GreenSumNode, right: GreenSumNode): GreenSumNode[] {
+  if (left.height === right.height) {
+    if ('items' in left && 'items' in right) {
+      return left.count + right.count <= LEAF_MAX ? [makeGreenLeaf([...left.items, ...right.items])] : [left, right]
+    }
+    const a = left as GreenSumBranch
+    const b = right as GreenSumBranch
+    return splitGreenBranches(left.height, [...a.children, ...b.children])
+  }
+  if (left.height > right.height) {
+    const kids = (left as GreenSumBranch).children
+    return splitGreenBranches(left.height, [...kids.slice(0, -1), ...joinGreenTrees(kids[kids.length - 1], right)])
+  }
+  const kids = (right as GreenSumBranch).children
+  return splitGreenBranches(right.height, [...joinGreenTrees(left, kids[0]), ...kids.slice(1)])
+}
+
+function concatGreenTrees(left: GreenSumNode | null, right: GreenSumNode | null): GreenSumNode | null {
+  if (!left || !right) return left ?? right
+  const nodes = joinGreenTrees(left, right)
+  return nodes.length === 1 ? nodes[0] : makeGreenBranch(nodes[0].height + 1, nodes)
+}
+
+function compactGreenRoot(root: GreenSumNode): GreenSumNode {
+  while ('children' in root && root.children.length === 1) root = root.children[0]
+  return root
+}
+
+/** Keep only the pages in a complete fragment, dropping the surrounding root. */
+export function greenSumFragment(root: GreenSumNode, from: number, to: number): GreenSumNode | undefined {
+  const tail = cutGreenTree(root, from)[1]
+  const fragment = tail && cutGreenTree(tail, to - from)[0]
+  return fragment ? compactGreenRoot(fragment) : undefined
+}
+
+/** Splice an already built fragment without flattening it back to children. */
+export function greenSumSpliceTree(
+  root: GreenSumNode, from: number, to: number, replacement: GreenSumNode,
+): GreenSumNode {
+  const [prefix, rest] = cutGreenTree(root, from)
+  const suffix = rest ? cutGreenTree(rest, to - from)[1] : null
+  return compactGreenRoot(concatGreenTrees(concatGreenTrees(prefix, replacement), suffix)!)
+}
+
 // ─── Red SumTree ────────────────────────────────────────────────────────────
 
 export interface RedSumLeaf {
   readonly height: 0
   readonly green: GreenSumLeaf
-  readonly items: readonly RedNode[]
+  readonly items: (RedNode | undefined)[]
+  readonly build?: BuildRedChild
 }
 
 export interface RedSumBranch {
@@ -410,7 +494,71 @@ export interface RedSumBranch {
   readonly children: readonly RedSumNode[]
 }
 
-export type RedSumNode = RedSumLeaf | RedSumBranch
+type BuildRedChild = (g: GreenNode, offset: number, parent: RedNode) => RedNode
+
+interface DeferredRedSum {
+  readonly height: number
+  readonly green: GreenSumNode
+  readonly build: BuildRedChild
+  realized?: RedSumLeaf | RedSumBranch
+}
+
+export type RedSumNode = RedSumLeaf | RedSumBranch | DeferredRedSum
+
+export function deferRedSum(green: GreenSumNode, build: BuildRedChild): RedSumNode {
+  return { height: green.height, green, build }
+}
+
+function realizeRedSum(node: RedSumNode): RedSumLeaf | RedSumBranch {
+  if ('items' in node || 'children' in node) return node
+  if (!node.realized) {
+    const { green, build } = node
+    node.realized = 'items' in green
+      ? { height: 0, green, items: new Array(green.count), build }
+      : { height: green.height, green, children: green.children.map(child => deferRedSum(child, build)) }
+  }
+  return node.realized
+}
+
+function readRedLeaf(leaf: RedSumLeaf, index: number, offset: number, parent: RedNode): RedNode {
+  return leaf.items[index] ??= leaf.build!(leaf.green.items[index], offset, parent)
+}
+
+/** Locate a Green page at its old rank without visiting unrelated Red pages. */
+function findRedPage(root: RedSumNode, index: number, green: GreenSumNode): RedSumNode | undefined {
+  if (index < 0) return undefined
+  let node = root
+  while (index < node.green.count) {
+    if (index === 0 && node.green === green) return node
+    if (node.height <= green.height) return undefined
+    const { children } = realizeRedSum(node) as RedSumBranch
+    for (const child of children) {
+      if (index < child.green.count) {
+        node = child
+        break
+      }
+      index -= child.green.count
+    }
+  }
+  return undefined
+}
+
+function findExistingRed(root: RedSumNode, index: number): RedNode | undefined {
+  if (index < 0 || index >= root.green.count) return undefined
+  let node = root
+  while (true) {
+    const ready = 'items' in node || 'children' in node ? node : node.realized
+    if (!ready) return undefined
+    if ('items' in ready) return ready.items[index]
+    for (const child of ready.children) {
+      if (index < child.green.count) {
+        node = child
+        break
+      }
+      index -= child.green.count
+    }
+  }
+}
 
 /**
  * Build a `RedSumNode` mirroring `green` from scratch, using `buildChild` for
@@ -420,7 +568,7 @@ export function buildRedSumTree(
   green: GreenSumNode,
   startOffset: number,
   parent: RedNode,
-  buildChild: (g: GreenNode, offset: number) => RedNode,
+  buildChild: BuildRedChild,
 ): RedSumNode {
   const buildRec = (g: GreenSumNode, baseOffset: number, baseIndex: number): RedSumNode => {
     if (g.height === 0) {
@@ -428,7 +576,7 @@ export function buildRedSumTree(
       const items = new Array<RedNode>(gItems.length)
       let off = baseOffset
       for (let i = 0; i < gItems.length; i++) {
-        const r = buildChild(gItems[i], off)
+        const r = buildChild(gItems[i], off, parent)
         r.parent = parent
         r.setIdxCache(baseIndex + i)
         items[i] = r
@@ -459,24 +607,101 @@ export function buildRedSumTree(
  * synced lazily whenever a child is actually accessed via `redSumAt`,
  * `redSumSlice`, or `flattenRedSumTree`.
  */
-/** Collect every leaf `RedNode` under `nodes[lo..hi]` into a GreenNode-keyed reuse pool. */
-function collectRedPool(nodes: readonly RedSumNode[], lo: number, hi: number): Map<GreenNode, RedNode[]> {
-  const pool = new Map<GreenNode, RedNode[]>()
-  const visit = (node: RedSumNode): void => {
-    if (node.height === 0) {
-      const items = (node as RedSumLeaf).items
+interface SpliceRanks { from: number; oldTo: number; newTo: number; projectRed?: boolean }
+
+const redProjectionDepth = new WeakMap<RedSumNode, number>()
+const MAX_LAZY_RED_PROJECTIONS = 12
+
+function projectRedSplice(
+  green: GreenSumNode, old: RedSumNode,
+  build: BuildRedChild, edit: SpliceRanks, stats?: { adopted: number },
+): RedSumNode {
+  const shift = edit.oldTo - edit.newTo
+  const depth = edit.projectRed ? (redProjectionDepth.get(old) ?? 0) + 1 : 0
+  const lazy = depth > 0 && depth <= MAX_LAZY_RED_PROJECTIONS
+  const project = (page: GreenSumNode, rank: number): RedSumNode => {
+    const end = rank + page.count
+    if (rank >= edit.from && end <= edit.newTo) return deferRedSum(page, build)
+    if (end <= edit.from || rank >= edit.newTo) {
+      const original = findRedPage(old, rank + (rank >= edit.newTo ? shift : 0), page)
+      if (original) {
+        if (stats && !lazy) stats.adopted += page.count
+        return original
+      }
+    }
+    if ('items' in page) {
+      const items: (RedNode | undefined)[] = new Array(page.count)
+      for (let i = 0; i < page.count; i++) {
+        const index = rank + i
+        if (index >= edit.from && index < edit.newTo) continue
+        const candidate = findExistingRed(old, index + (index >= edit.newTo ? shift : 0))
+        if (candidate?.green === page.items[i]) {
+          items[i] = candidate
+          if (stats && !lazy) stats.adopted++
+        }
+      }
+      return { height: 0, green: page, items, build }
+    }
+    const readChildren = () => {
+      let nextRank = rank
+      return page.children.map(child => {
+        const next = project(child, nextRank)
+        nextRank += child.count
+        return next
+      })
+    }
+    if (!lazy) return { height: page.height, green: page, children: readChildren() }
+    let children: RedSumNode[] | undefined
+    return { height: page.height, green: page, get children() { return children ??= readChildren() } }
+  }
+  const result = project(green, 0)
+  if (lazy) {
+    redProjectionDepth.set(result, depth)
+    if (stats) stats.adopted += green.count - (edit.newTo - edit.from)
+  }
+  return result
+}
+
+interface RedPool {
+  readonly positions: Map<number, RedNode>
+  readonly nodes: Map<GreenNode, RedNode[]>
+}
+
+/** Collect surviving Red nodes in reshaped branches, omitting the known deletion. */
+function collectRedPool(
+  nodes: readonly RedSumNode[], lo: number, hi: number, index: number, edit?: SpliceRanks,
+): RedPool {
+  const pool: RedPool = { positions: new Map(), nodes: new Map() }
+  const visit = (node: RedSumNode, start: number): void => {
+    if (edit && start >= edit.from && start + node.green.count <= edit.oldTo) return
+    const ready = 'items' in node || 'children' in node ? node : node.realized
+    if (!ready) return
+    if ('items' in ready) {
+      const items = ready.items
       for (let i = 0; i < items.length; i++) {
+        if (edit && start + i >= edit.from && start + i < edit.oldTo) continue
         const r = items[i]
-        const list = pool.get(r.green)
+        if (!r) continue
+        if (edit) {
+          pool.positions.set(start + i, r)
+          continue
+        }
+        const list = pool.nodes.get(r.green)
         if (list) list.push(r)
-        else pool.set(r.green, [r])
+        else pool.nodes.set(r.green, [r])
       }
       return
     }
-    const kids = (node as RedSumBranch).children
-    for (let i = 0; i < kids.length; i++) visit(kids[i])
+    const kids = ready.children
+    for (const child of kids) {
+      visit(child, start)
+      start += child.green.count
+    }
   }
-  for (let i = lo; i <= hi; i++) visit(nodes[i])
+  for (let i = lo; i <= hi; i++) {
+    visit(nodes[i], index)
+    index += nodes[i].green.count
+  }
   return pool
 }
 
@@ -486,10 +711,13 @@ function buildRedSumFromPool(
   startOffset: number,
   startIndex: number,
   parent: RedNode,
-  pool: Map<GreenNode, RedNode[]>,
-  buildChild: (g: GreenNode, offset: number) => RedNode,
+  pool: RedPool | null,
+  buildChild: BuildRedChild,
   stats?: { adopted: number },
+  edit?: SpliceRanks,
 ): RedSumNode {
+  const oldRank = (index: number) => !edit || index < edit.from ? index
+    : index < edit.newTo ? -1 : index + edit.oldTo - edit.newTo
   const buildRec = (g: GreenSumNode, baseOffset: number, baseIndex: number): RedSumNode => {
     if (g.height === 0) {
       const gItems = (g as GreenSumLeaf).items
@@ -497,14 +725,16 @@ function buildRedSumFromPool(
       let off = baseOffset
       for (let i = 0; i < gItems.length; i++) {
         const gChild = gItems[i]
-        const list = pool.get(gChild)
+        const list = edit ? undefined : pool?.nodes.get(gChild)
+        const at = edit ? pool?.positions.get(oldRank(baseIndex + i)) : undefined
         let r: RedNode
-        if (list && list.length > 0) {
-          r = list.shift()!
+        const reusable = at?.green === gChild ? at : list?.shift()
+        if (reusable) {
+          r = reusable
           r.setStart(off)
           if (stats) stats.adopted++
         } else {
-          r = buildChild(gChild, off)
+          r = buildChild(gChild, off, parent)
         }
         r.parent = parent
         r.setIdxCache(baseIndex + i)
@@ -532,37 +762,54 @@ export function reconcileRedSumTree(
   oldRed: RedSumNode,
   startOffset: number,
   parent: RedNode,
-  buildChild: (g: GreenNode, offset: number) => RedNode,
+  buildChild: BuildRedChild,
   reuseChild: (g: GreenNode, old: RedNode, offset: number) => RedNode,
   stats?: { adopted: number },
+  edit?: SpliceRanks,
 ): RedSumNode {
+  if (
+    edit &&
+    (edit.projectRed ||
+      newGreen.height !== oldRed.height ||
+      edit.oldTo !== edit.newTo ||
+      Math.max(edit.oldTo, edit.newTo) - edit.from >= SUM_TREE_THRESHOLD)
+  ) {
+    return projectRedSplice(newGreen, oldRed, buildChild, edit, stats)
+  }
   const rec = (
     g: GreenSumNode,
     old: RedSumNode | null,
     baseOffset: number,
     baseIndex: number,
+    oldBaseIndex: number,
   ): RedSumNode => {
     if (old !== null && g === old.green) {
       if (stats) stats.adopted += g.count
       return old
     }
 
+    if (old) old = realizeRedSum(old)
+
     if (g.height === 0) {
       const gLeaf = g as GreenSumLeaf
       const gItems = gLeaf.items
       if (old !== null && old.height === 0) {
-        const oItems = (old as RedSumLeaf).items
+        const oldLeaf = old as RedSumLeaf
+        const oItems = oldLeaf.items
+        const oldGreen = oldLeaf.green.items
         const gLen = gItems.length
-        const items = new Array<RedNode>(gLen)
+        const items = new Array<RedNode | undefined>(gLen)
         const limit = Math.min(gLen, oItems.length)
 
         let lo = 0
         let off = baseOffset
-        while (lo < limit && gItems[lo] === oItems[lo].green) {
+        while (lo < limit && gItems[lo] === oldGreen[lo]) {
           const c = oItems[lo]
-          c.setStart(off)
-          c.parent = parent
-          c.setIdxCache(baseIndex + lo)
+          if (c) {
+            c.setStart(off)
+            c.parent = parent
+            c.setIdxCache(baseIndex + lo)
+          }
           items[lo] = c
           off += gItems[lo].width
           lo++
@@ -573,38 +820,41 @@ export function reconcileRedSumTree(
         let oHi = oItems.length - 1
         let endOff = baseOffset + g.width
         const suffixStart = gHi
-        while (gHi >= lo && oHi >= lo && gItems[gHi] === oItems[oHi].green) {
+        while (gHi >= lo && oHi >= lo && gItems[gHi] === oldGreen[oHi]) {
           endOff -= gItems[gHi].width
           const c = oItems[oHi]
-          c.setStart(endOff)
-          c.parent = parent
-          c.setIdxCache(baseIndex + gHi)
+          if (c) {
+            c.setStart(endOff)
+            c.parent = parent
+            c.setIdxCache(baseIndex + gHi)
+          }
           items[gHi] = c
           gHi--
           oHi--
         }
         if (stats) stats.adopted += suffixStart - gHi
 
-        if (gHi === lo && oHi === lo) {
-          const c = reuseChild(gItems[lo], oItems[lo], off)
+        const oldMiddle = oItems[lo]
+        if (gHi === lo && oHi === lo && oldMiddle) {
+          const c = reuseChild(gItems[lo], oldMiddle, off)
           c.parent = parent
           c.setIdxCache(baseIndex + lo)
           items[lo] = c
         } else {
           let midOff = off
           for (let i = lo; i <= gHi; i++) {
-            const c = buildChild(gItems[i], midOff)
+            const c = buildChild(gItems[i], midOff, parent)
             c.parent = parent
             c.setIdxCache(baseIndex + i)
             items[i] = c
             midOff += gItems[i].width
           }
         }
-        return { height: 0, green: gLeaf, items }
+        return { height: 0, green: gLeaf, items, build: buildChild }
       }
       if (old !== null) {
-        const pool = collectRedPool([old], 0, 0)
-        return buildRedSumFromPool(g, baseOffset, baseIndex, parent, pool, buildChild, stats)
+        const pool = collectRedPool([old], 0, 0, oldBaseIndex, edit)
+        return buildRedSumFromPool(g, baseOffset, baseIndex, parent, pool, buildChild, stats, edit)
       }
       return buildRedSumTree(g, baseOffset, parent, buildChild)
     }
@@ -639,17 +889,15 @@ export function reconcileRedSumTree(
       }
 
       if (gHi === lo && oHi === lo) {
-        kids[lo] = rec(gKids[lo], oKids[lo], off, idx)
+        kids[lo] = rec(gKids[lo], oKids[lo], off, idx, oldBaseIndex + idx - baseIndex)
       } else {
         // Leaf split / merge changed branch count in `[lo..gHi]`: preserve
         // every untouched RedNode's identity from `oKids[lo..oHi]`.
-        const pool = oHi >= lo ? collectRedPool(oKids, lo, oHi) : null
+        const pool = oHi >= lo ? collectRedPool(oKids, lo, oHi, oldBaseIndex + idx - baseIndex, edit) : null
         let midOff = off
         let midIdx = idx
         for (let i = lo; i <= gHi; i++) {
-          kids[i] = pool
-            ? buildRedSumFromPool(gKids[i], midOff, midIdx, parent, pool, buildChild, stats)
-            : buildRedSumTree(gKids[i], midOff, parent, buildChild)
+          kids[i] = buildRedSumFromPool(gKids[i], midOff, midIdx, parent, pool, buildChild, stats, edit)
           midOff += gKids[i].width
           midIdx += gKids[i].count
         }
@@ -658,13 +906,13 @@ export function reconcileRedSumTree(
     }
 
     if (old !== null) {
-      const pool = collectRedPool([old], 0, 0)
-      return buildRedSumFromPool(g, baseOffset, baseIndex, parent, pool, buildChild, stats)
+      const pool = collectRedPool([old], 0, 0, oldBaseIndex, edit)
+      return buildRedSumFromPool(g, baseOffset, baseIndex, parent, pool, buildChild, stats, edit)
     }
     return buildRedSumTree(g, baseOffset, parent, buildChild)
   }
 
-  return rec(newGreen, oldRed, startOffset, 0)
+  return rec(newGreen, oldRed, startOffset, 0, 0)
 }
 
 /**
@@ -682,7 +930,7 @@ export function redSumAt(
   let idx = index
   let offset = rootInnerStart
   while (node.height > 0) {
-    const kids = (node as RedSumBranch).children
+    const kids = (realizeRedSum(node) as RedSumBranch).children
     for (let i = 0; i < kids.length; i++) {
       const c = kids[i]
       if (idx < c.green.count) {
@@ -693,9 +941,9 @@ export function redSumAt(
       offset += c.green.width
     }
   }
-  const items = (node as RedSumLeaf).items
-  for (let i = 0; i < idx; i++) offset += items[i].green.width
-  const child = items[idx]
+  const leaf = realizeRedSum(node) as RedSumLeaf
+  for (let i = 0; i < idx; i++) offset += leaf.green.items[i].width
+  const child = readRedLeaf(leaf, idx, offset, parent)
   child.setStart(offset)
   child.parent = parent
   child.setIdxCache(index)
@@ -719,14 +967,14 @@ export function redSumSlice(
   const out: RedNode[] = []
   const collect = (node: RedSumNode, baseIdx: number, baseOff: number): void => {
     if (baseIdx >= e || baseIdx + node.green.count <= s) return
-    if (node.height === 0) {
-      const items = (node as RedSumLeaf).items
+    const ready = realizeRedSum(node)
+    if ('items' in ready) {
       const lo = Math.max(0, s - baseIdx)
-      const hi = Math.min(items.length, e - baseIdx)
+      const hi = Math.min(ready.items.length, e - baseIdx)
       let off = baseOff
-      for (let i = 0; i < lo; i++) off += items[i].green.width
+      for (let i = 0; i < lo; i++) off += ready.green.items[i].width
       for (let i = lo; i < hi; i++) {
-        const child = items[i]
+        const child = readRedLeaf(ready, i, off, parent)
         child.setStart(off)
         child.parent = parent
         child.setIdxCache(baseIdx + i)
@@ -735,7 +983,7 @@ export function redSumSlice(
       }
       return
     }
-    const kids = (node as RedSumBranch).children
+    const kids = ready.children
     let curIdx = baseIdx
     let curOff = baseOff
     for (let i = 0; i < kids.length; i++) {
@@ -760,10 +1008,10 @@ export function flattenRedSumTree(
   let w = 0
   let off = rootInnerStart
   const visit = (node: RedSumNode): void => {
-    if (node.height === 0) {
-      const items = (node as RedSumLeaf).items
-      for (let i = 0; i < items.length; i++) {
-        const child = items[i]
+    const ready = realizeRedSum(node)
+    if ('items' in ready) {
+      for (let i = 0; i < ready.items.length; i++) {
+        const child = readRedLeaf(ready, i, off, parent)
         child.setStart(off)
         child.parent = parent
         child.setIdxCache(w)
@@ -772,7 +1020,7 @@ export function flattenRedSumTree(
       }
       return
     }
-    const kids = (node as RedSumBranch).children
+    const kids = ready.children
     for (let i = 0; i < kids.length; i++) visit(kids[i])
   }
   visit(root)

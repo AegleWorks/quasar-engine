@@ -46,10 +46,15 @@ export function isPlainDocument(root: GreenNode): boolean {
   return plain
 }
 
+/** Cache the proof after a splice whose old root and replacement are both literal. */
+export function rememberPlainDocument(root: GreenNode, plain = true): void {
+  plainRoots.set(root, plain)
+}
+
 // Bit 0 describes a run starting with text, bit 1 one starting with a break.
 const literalLineMasks = new WeakMap<GreenSumNode, number>()
 
-function literalLineMask(nodes: readonly GreenNode[]): number {
+export function literalLineMask(nodes: readonly GreenNode[]): number {
   let mask = 3
   for (let i = 0; i < nodes.length && mask; i++) {
     const node = nodes[i]
@@ -58,6 +63,10 @@ function literalLineMask(nodes: readonly GreenNode[]): number {
     else return 0
   }
   return mask
+}
+
+export function rememberLiteralLineMask(tree: GreenSumNode, mask: number): void {
+  literalLineMasks.set(tree, mask)
 }
 
 function literalLineTreeMask(tree: GreenSumNode): number {
@@ -81,6 +90,35 @@ function literalLineTreeMask(tree: GreenSumNode): number {
 /** Aligned literal lines can be cut at a newline without breaking inline markup. */
 export function hasLiteralAlignmentLines(node: GreenNode): boolean {
   if (node.kind !== 'left' && node.kind !== 'center' && node.kind !== 'right') return false
+  return containsLiteralLines(node)
+}
+
+/** An unattributed quote has the same independent literal-line seams. */
+export function hasWindowedLiteralLines(node: GreenNode): boolean {
+  return node.kind === 'quote' && !node.text ? containsLiteralLines(node) : hasLiteralAlignmentLines(node)
+}
+
+function containsLiteralLines(node: GreenNode): boolean {
   if ((node.childCount & 1) === 0) return false
   return ((node.sumTree ? literalLineTreeMask(node.sumTree) : literalLineMask(node.children)) & 1) !== 0
+}
+
+const literalFlow = new WeakMap<GreenSumNode, boolean>()
+
+function literalFlowChild(node: GreenNode): boolean {
+  return node.kind === 'spacing' || node.kind === 'empty_line' ||
+    (node.kind === 'text' && !node.text.includes('[') && !node.text.includes(']'))
+}
+
+function literalFlowTree(tree: GreenSumNode): boolean {
+  const cached = literalFlow.get(tree)
+  if (cached !== undefined) return cached
+  const result = 'items' in tree ? tree.items.every(literalFlowChild) : tree.children.every(literalFlowTree)
+  literalFlow.set(tree, result)
+  return result
+}
+
+/** A container whose body has no tokens that carry parser state across lines. */
+export function hasLiteralFlow(node: GreenNode): boolean {
+  return node.sumTree ? literalFlowTree(node.sumTree) : node.children.every(literalFlowChild)
 }

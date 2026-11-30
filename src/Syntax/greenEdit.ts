@@ -21,7 +21,7 @@
  */
 
 import { GreenNode, greenNode } from './GreenNode'
-import { SUM_TREE_THRESHOLD, greenSumReplaceAt, greenSumSplice, flattenGreenSumTree } from './ChildSumTree'
+import { SUM_TREE_THRESHOLD, greenSumReplaceAt, greenSumSplice, greenSumSpliceTree, flattenGreenSumTree } from './ChildSumTree'
 
 /** One step of the descent from the root to the node being replaced. */
 export interface SpineStep {
@@ -45,6 +45,7 @@ export interface SpineStep {
 export function spliceGreen(
   spine: readonly SpineStep[],
   replacement: GreenNode,
+  onReplace?: (previous: GreenNode, updated: GreenNode, index: number) => void,
 ): GreenNode {
   let current = replacement
 
@@ -54,6 +55,7 @@ export function spliceGreen(
     if (tree !== null) {
       const nextTree = greenSumReplaceAt(tree, index, current)
       current = GreenNode.fromSumTree(node.kind, node.text, nextTree, node.leadingWidth, node.trailingWidth)
+      onReplace?.(node, current, index)
       continue
     }
     const oldChildren = node.children as readonly GreenNode[]
@@ -75,6 +77,7 @@ export function spliceGreen(
       true,
       node.shiftChunkOffsets(index, delta),
     )
+    onReplace?.(node, current, index)
   }
 
   return current
@@ -139,4 +142,12 @@ export function withChildrenSpliced(
   const chunkOffsets = sameLength ? node.shiftChunkOffsets(from, addedWidth - removedWidth) : null
 
   return new GreenNode(node.kind, node.text, children, node.leadingWidth, node.trailingWidth, innerWidth, true, chunkOffsets)
+}
+
+/** Preserve the branches produced by parsing a wide replacement. */
+export function withFragmentSpliced(node: GreenNode, from: number, to: number, fragment: GreenNode): GreenNode {
+  const tree = node.sumTree
+  const inserted = fragment.sumTree
+  if (!tree || !inserted) return withChildrenSpliced(node, from, to, fragment.children)
+  return GreenNode.fromSumTree(node.kind, node.text, greenSumSpliceTree(tree, from, to, inserted), node.leadingWidth, node.trailingWidth)
 }

@@ -42,11 +42,16 @@
 import { RedNode } from '../Syntax/RedNode'
 import type { GreenNode } from '../Syntax/GreenNode'
 import { isPlainBlock, isPlainDocument } from '../Syntax/PlainBlocks'
-import { getBlockWindow, getMountedBlockSplice, type BlockSplice, type BlockWindow } from '../Incremental/BlockSplice'
+import { getBlockWindow, getMountedBlockSplice, hasOnlyLiteralEditsSince, rebaseBlockWindow, type BlockSplice, type BlockWindow } from '../Incremental/BlockSplice'
 import { HTMLRenderer } from './HTMLRenderer'
 import { morphHTML, morphTemplateElement } from './DOMMorpher'
 import { patchEditableRun } from './EditableRunPatch'
+import { RunSumTree, type RunEntry } from './RunSumTree'
+import { TEXT_LEAF_ATTR } from './domMarkers'
+import { findPreviewTextLeafIn, rekeyPreviewTextLeaf } from './PreviewTextLeaves'
 import { isNewlineNode } from './terminalLine'
+import { breaksLine, LINE_ID_PREFIX } from '../Semantic/lines'
+import { commonPrefixSuffix } from '../Utils/textDiff'
 import type { TextChangeRange } from '../Incremental/ChangeTracker'
 
 export interface PatchBlocksOptions {
@@ -103,6 +108,10 @@ interface PatchRun {
   blockKeys: string[]
   /** The run's first block, for content morphing. */
   node: RedNode
+  /** The run was verified to contain just this literal text node. */
+  literalText?: Text
+  /** HTML is deliberately dropped after a direct edit to marked text leaves. */
+  textAnchor?: { rank: number; element: Element }
   /**
    * Block-list indices spanned by the run (`blockTo` exclusive), used by the
    * windowed reconcile to locate runs by CHURN (block identity) instead of
@@ -136,8 +145,12 @@ interface PatchCache {
   lastHtml: Map<string, string>
   /** Last render classification per block key. */
   lastClass: Map<string, RunKind>
-  /** Ordered runs from the previous patch — the 1:1 mirror of childNodes. */
+  /** Ordered runs from the previous patch — the 1:1 mirror of childNodes (lazy when `runTree` is active). */
   lastRuns: PatchRun[]
+  /** Persistent B-Tree over DOM runs & empty slots for O(log B + Δ) rich-document patching. */
+  runTree: RunSumTree | null
+  /** False after a RunSumTree fast-path edit skipped O(B) legacy array/map maintenance. */
+  legacySynced: boolean
   renderedRoot: GreenNode | null
   renderedWindow?: BlockWindow
   renderer: HTMLRenderer | null
@@ -207,6 +220,8 @@ function getCache(container: HTMLElement): PatchCache {
       lastHtml: new Map(),
       lastClass: new Map(),
       lastRuns: [],
+      runTree: null,
+      legacySynced: true,
       renderedRoot: null,
       renderer: null,
       sourceStart: 0,
@@ -322,7 +337,7 @@ function renderedTag(html: string): string | null {
  */
 function shouldMorphInPlace(
   element: Element,
-  run: PatchRun,
+  run: { kind: RunKind; node: RedNode; html: string },
 ): boolean {
   return (
     run.kind === 'element' &&
@@ -351,24 +366,170 @@ function patchPlainParagraph(element: Element, before: string, after: string): b
   return true
 }
 
-function updateRunContent(container: HTMLElement, element: Node, run: PatchRun, renderer: HTMLRenderer, previous?: PatchRun): void {
+const SAFE_INLINE_WRAPPERS: ReadonlySet<string> = new Set([
+  'paragraph', 'bold', 'italic', 'underline', 'strikethrough',
+  'color', 'font_size', 'font', 'url', 'sup', 'sub', 'inline_code',
+])
+const NON_DIRECT_TEXT = /[\r\0\uD800-\uDFFF]/u
+
+type InlinePatchOp =
+  | { kind: 'id'; el: Element; oldId: string; newId: string }
+  | { kind: 'leaf'; el: Element; text: Text; oldId: string; newId: string; oldText: string; newText: string }
+
+/**
+ * Transactional AST-to-DOM verification for structurally identical inline trees.
+ * Collects minimal DOM updates without calling `template.innerHTML` or `morphTemplateElement`;
+ * returns `false` (mutating nothing) whenever any tag, attribute, or DOM child disagrees.
+ */
+function verifyInlineStructure(
+  oldNode: RedNode,
+  newNode: RedNode,
+  domNode: Node,
+  ops: InlinePatchOp[],
+): boolean {
+  if (domNode.nodeType !== 1) return false
+  const el = domNode as Element
+
+  if (oldNode.kind === 'text' && newNode.kind === 'text') {
+    if (oldNode.childCount !== 0 || newNode.childCount !== 0) return false
+    const oldText = oldNode.text
+    const newText = newNode.text
+    if (!oldText || !newText || NON_DIRECT_TEXT.test(oldText) || NON_DIRECT_TEXT.test(newText)) return false
+    if (el.localName !== 'span' || el.getAttribute(TEXT_LEAF_ATTR) !== oldNode.id) return false
+    const text = el.firstChild
+    if (!text || text !== el.lastChild || text.nodeType !== 3 || (text as Text).data !== oldText) return false
+    if (oldNode.id !== newNode.id || oldText !== newText) {
+      ops.push({ kind: 'leaf', el, text: text as Text, oldId: oldNode.id, newId: newNode.id, oldText, newText })
+    }
+    return true
+  }
+
+  if (oldNode.kind !== newNode.kind || !SAFE_INLINE_WRAPPERS.has(oldNode.kind)) return false
+  if (oldNode.text !== newNode.text) return false
+  // Bare `[url]text[/url]` derives `href` from child text — require explicit `=href`.
+  if (oldNode.kind === 'url' && oldNode.text === '') return false
+  if (oldNode.childCount !== newNode.childCount) return false
+
+  const liveId = el.getAttribute('data-node-id')
+  if (liveId !== null) {
+    if (liveId !== oldNode.id) return false
+    if (oldNode.id !== newNode.id) ops.push({ kind: 'id', el, oldId: oldNode.id, newId: newNode.id })
+  }
+
+  const kids = el.childNodes
+  if (kids.length !== oldNode.childCount) return false
+  for (let i = 0; i < oldNode.childCount; i++) {
+    const oc = oldNode.childAt(i)!
+    const nc = newNode.childAt(i)!
+    if (oc === nc) continue
+    if (!verifyInlineStructure(oc, nc, kids[i], ops)) return false
+  }
+  return true
+}
+
+function commitInlineOps(container: HTMLElement, ops: readonly InlinePatchOp[]): void {
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i]
+    if (op.kind === 'id') {
+      op.el.setAttribute('data-node-id', op.newId)
+    } else {
+      if (op.oldText !== op.newText) {
+        const diff = commonPrefixSuffix(op.oldText, op.newText)
+        if (diff.prefix !== diff.suffixStartA || diff.prefix !== diff.suffixStartB) {
+          op.text.replaceData(
+            diff.prefix,
+            diff.suffixStartA - diff.prefix,
+            op.newText.slice(diff.prefix, diff.suffixStartB),
+          )
+        }
+      }
+      if (op.oldId !== op.newId) {
+        op.el.setAttribute(TEXT_LEAF_ATTR, op.newId)
+        rekeyPreviewTextLeaf(container, op.oldId, op.newId, op.el)
+      }
+    }
+  }
+}
+
+/** O(1) in-place re-id for simple `<br>` / `<div class="bb-empty-line">` / swallowed newline elements. */
+function patchSimpleBreak(element: Element, oldNode: RedNode, newNode: RedNode, newHtml: string): boolean {
+  if (oldNode.kind !== newNode.kind) return false
+  if (oldNode.kind === 'spacing' && element.localName === 'br') {
+    if (newHtml === `<br data-node-id="${newNode.id}">` && element.getAttribute('data-node-id') === oldNode.id) {
+      if (oldNode.id !== newNode.id) element.setAttribute('data-node-id', newNode.id)
+      return true
+    }
+  } else if (oldNode.kind === 'empty_line' && element.localName === 'div' && element.className === 'bb-empty-line') {
+    if (
+      newHtml === `<div class="bb-empty-line" data-node-id="${newNode.id}"><br></div>` &&
+      element.getAttribute('data-node-id') === oldNode.id &&
+      element.childNodes.length === 1 &&
+      element.firstElementChild?.localName === 'br'
+    ) {
+      if (oldNode.id !== newNode.id) element.setAttribute('data-node-id', newNode.id)
+      return true
+    }
+  } else if ((oldNode.kind === 'spacing' || oldNode.kind === 'empty_line') && element.localName === 'span') {
+    if (
+      newHtml === `<span data-bb-nl hidden data-node-id="${newNode.id}"></span>` &&
+      element.hasAttribute('data-bb-nl') &&
+      element.getAttribute('data-node-id') === oldNode.id &&
+      element.childNodes.length === 0
+    ) {
+      if (oldNode.id !== newNode.id) element.setAttribute('data-node-id', newNode.id)
+      return true
+    }
+  }
+  return false
+}
+
+/** Patch a structurally unchanged rich inline block (e.g. paragraph with `[b]`/`[color]`/`[url]`) without `template.innerHTML`. */
+function patchSameStructureInline(
+  container: HTMLElement,
+  element: Element,
+  oldNode: RedNode,
+  newNode: RedNode,
+  renderer: HTMLRenderer,
+): boolean {
+  if (!renderer.supportsPlainBlockSplices() || !renderer.supportsEditableRunPatches()) return false
+  if (oldNode.kind !== 'paragraph' || newNode.kind !== 'paragraph') return false
+  if (element.localName !== 'span' || !element.classList.contains('bb-paragraph')) return false
+  const ops: InlinePatchOp[] = []
+  if (!verifyInlineStructure(oldNode, newNode, element, ops)) return false
+  commitInlineOps(container, ops)
+  return true
+}
+
+function updateRunContent(
+  container: HTMLElement,
+  element: Node,
+  run: { kind: RunKind; node: RedNode; html: string },
+  renderer: HTMLRenderer,
+  previous?: { node: RedNode; html: string },
+): Node {
   if (element.nodeType === 1) {
     const current = element as Element
     if (shouldMorphInPlace(current, run)) {
-      if (previous?.node.kind === 'paragraph' && run.node.kind === 'paragraph' &&
-        patchPlainParagraph(current, previous.html, run.html)) return
+      if (previous && patchSimpleBreak(current, previous.node, run.node, run.html)) return current
+      if (previous?.node.kind === 'paragraph' && run.node.kind === 'paragraph') {
+        if (patchPlainParagraph(current, previous.html, run.html)) return current
+        if (patchSameStructureInline(container, current, previous.node, run.node, renderer)) return current
+      }
       if (previous && renderer.supportsEditableRunPatches() &&
-        patchEditableRun(container, current, previous.html, run.html)) return
+        patchEditableRun(container, current, previous.html, run.html)) return current
       const next = nodeFromHtml(run.html)
       if (next.nodeType === 1 && (next as Element).tagName === current.tagName) {
         morphTemplateElement(current, next as Element)
+        return current
       } else {
         container.replaceChild(next, current)
+        return next
       }
-      return
     }
   }
-  container.replaceChild(nodeFromHtml(run.html), element)
+  const next = nodeFromHtml(run.html)
+  container.replaceChild(next, element)
+  return next
 }
 
 /**
@@ -391,14 +552,14 @@ function updateRunContent(container: HTMLElement, element: Node, run: PatchRun, 
  *
  * Returns old-run index → the new run that adopts it.
  */
-function adoptOrphanRuns(
-  oldRuns: readonly PatchRun[],
+function adoptOrphanRuns<T extends { kind: RunKind; node: RedNode; html: string }>(
+  oldRuns: readonly T[],
   oldNodeAt: (index: number) => Node | null | undefined,
-  newRuns: readonly PatchRun[],
-  isOldSurvivor: (run: PatchRun) => boolean,
-  isNewSurvivor: (run: PatchRun) => boolean,
-): Map<number, PatchRun> {
-  const pairs = new Map<number, PatchRun>()
+  newRuns: readonly T[],
+  isOldSurvivor: (run: T) => boolean,
+  isNewSurvivor: (run: T) => boolean,
+): Map<number, T> {
+  const pairs = new Map<number, T>()
   const orphansByGap = new Map<number, number[]>()
   let gap = 0
   for (let i = 0; i < oldRuns.length; i++) {
@@ -486,6 +647,138 @@ function recordSnapshot(cache: PatchCache, root: RedNode, renderer: HTMLRenderer
     ? renderer : null
 }
 
+/** Build `RunEntry[]` covering every block (including `'none'` gaps) with live DOM nodes attached. */
+function buildRunEntriesFromDom(
+  container: ParentNode,
+  blocks: readonly RedNode[],
+  keys: readonly string[],
+  getHtml: (node: RedNode, key: string) => { html: string; kind: RunKind },
+): RunEntry[] {
+  const entries: RunEntry[] = []
+  const nodes = container.childNodes
+  let domIdx = 0
+  let textRun: RunEntry | null = null
+  for (let i = 0; i < blocks.length; i++) {
+    const node = blocks[i]
+    const key = keys[i]
+    const { html, kind } = getHtml(node, key)
+    if (kind === 'none') {
+      textRun = null
+      entries.push({
+        key,
+        kind: 'none',
+        blockCount: 1,
+        domCount: 0,
+        html: '',
+        blockKeys: [key],
+        node,
+        domNode: null,
+      })
+    } else if (kind === 'element') {
+      textRun = null
+      entries.push({
+        key,
+        kind: 'element',
+        blockCount: 1,
+        domCount: 1,
+        html,
+        blockKeys: [key],
+        node,
+        domNode: nodes[domIdx++] ?? null,
+      })
+    } else if (textRun) {
+      textRun.html += html
+      textRun.blockCount++
+      textRun.blockKeys.push(key)
+      ;(textRun.blockNodes ??= [textRun.node]).push(node)
+    } else {
+      textRun = {
+        key,
+        kind: 'text',
+        blockCount: 1,
+        domCount: 1,
+        html,
+        blockKeys: [key],
+        node,
+        domNode: nodes[domIdx++] ?? null,
+      }
+      entries.push(textRun)
+    }
+  }
+  return entries
+}
+
+/** Lazily sync legacy flat arrays/maps from `cache.runTree` only when falling back to cold paths. */
+function ensureLegacySynced(cache: PatchCache): boolean {
+  if (cache.legacySynced) return true
+  const tree = cache.runTree
+  if (tree === null) return false
+  const entries = tree.toArray()
+  const keys: string[] = []
+  const runs: PatchRun[] = []
+  cache.lastNode.clear()
+  cache.lastHtml.clear()
+  cache.lastClass.clear()
+  cache.lastKeySet = new Set()
+  let blockIdx = 0
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]
+    if (e.hierarchicalBody) return false
+    const from = blockIdx
+    const to = blockIdx + e.blockCount
+    if (e.kind === 'none') {
+      const k = e.key
+      keys.push(k)
+      cache.lastKeySet.add(k)
+      cache.lastNode.set(k, e.node)
+      cache.lastHtml.set(k, '')
+      cache.lastClass.set(k, 'none')
+    } else if (e.kind === 'element') {
+      const k = e.key
+      keys.push(k)
+      cache.lastKeySet.add(k)
+      cache.lastNode.set(k, e.node)
+      cache.lastHtml.set(k, e.html)
+      cache.lastClass.set(k, 'element')
+      runs.push({
+        key: k,
+        kind: 'element',
+        html: e.html,
+        blockKeys: e.blockKeys,
+        node: e.node,
+        literalText: e.literalText,
+        textAnchor: e.textAnchor,
+        blockFrom: from,
+        blockTo: to,
+      })
+    } else {
+      const bNodes = e.blockNodes ?? [e.node]
+      for (let j = 0; j < e.blockKeys.length; j++) {
+        const k = e.blockKeys[j]
+        keys.push(k)
+        cache.lastKeySet.add(k)
+        cache.lastNode.set(k, bNodes[j] ?? e.node)
+        cache.lastHtml.set(k, j === 0 && e.blockKeys.length === 1 ? e.html : '')
+        cache.lastClass.set(k, 'text')
+      }
+      runs.push({
+        key: e.key,
+        kind: 'text',
+        html: e.html,
+        blockKeys: e.blockKeys,
+        node: e.node,
+        blockFrom: from,
+        blockTo: to,
+      })
+    }
+    blockIdx = to
+  }
+  cache.lastKeys = keys
+  cache.lastRuns = runs
+  cache.legacySynced = true
+  return true
+}
+
 function updateSparseRun(cache: PatchCache, before: PatchRun, after: PatchRun): void {
   if (before.key !== after.key) {
     cache.lastNode.delete(before.key)
@@ -501,6 +794,85 @@ function updateSparseRun(cache: PatchCache, before: PatchRun, after: PatchRun): 
   cache.lastKeySet.add(after.key)
 }
 
+const ESCAPED_LITERAL = /[&<>"'$\r\0\uD800-\uDFFF]/u
+const SURROGATE = /[\uD800-\uDFFF]/
+
+/** Write the exact source edit to a mounted paragraph, retaining its DOM nodes. */
+function patchLiteralParagraph(
+  container: HTMLElement, root: RedNode, renderer: HTMLRenderer, cache: PatchCache, splice: BlockSplice,
+): PatchBlocksStats | null {
+  const edit = splice.paragraphText
+  const window = getBlockWindow(root)
+  const count = window ? window.to - window.from : root.childCount
+  if (!edit || cache.renderer !== renderer || cache.idMode !== HTMLRenderer.idMode ||
+    !renderer.supportsPlainBlockSplices() || ESCAPED_LITERAL.test(edit.text)) return null
+  const index = splice.from
+  const runTree = cache.runTree
+  const treeHit = runTree !== null && runTree.totalBlocks === count ? runTree.findByBlock(index) : null
+  const beforeEntry = treeHit?.entry
+  const beforeLegacy = runTree === null && count === cache.lastRuns.length ? cache.lastRuns[index] : undefined
+  const beforeNode = beforeEntry ? beforeEntry.node : beforeLegacy?.node
+  const beforeHtml = beforeEntry ? beforeEntry.html : beforeLegacy?.html
+  const beforeLiteralText = beforeEntry ? beforeEntry.literalText : beforeLegacy?.literalText
+  if (beforeEntry) {
+    if (beforeEntry.kind !== 'element' || beforeEntry.blockCount !== 1 || beforeEntry.node.kind !== 'paragraph') return null
+  } else if (!beforeLegacy || beforeLegacy.kind !== 'element' || beforeLegacy.blockFrom !== index ||
+    beforeLegacy.blockTo !== index + 1 || beforeLegacy.node.kind !== 'paragraph') {
+    return null
+  }
+  const oldLeaf = beforeNode!.childAt(0)
+  const node = root.childAt(index + (window?.from ?? 0))
+  const leaf = node?.childAt(0)
+  if (!node || oldLeaf?.kind !== 'text' || leaf?.kind !== 'text' ||
+    SURROGATE.test(oldLeaf.text.slice(edit.start - 1, edit.start + 1)) ||
+    SURROGATE.test(oldLeaf.text.slice(edit.end - 1, edit.end + 1))) return null
+
+  const old = renderer.literalParagraphFrame(beforeNode!, oldLeaf)
+  const textParent = beforeLiteralText?.parentElement
+  // A native NodeList index can walk thousands of siblings. Use the RunSumTree's
+  // direct DOM node reference (O(log B)), falling back to literalText or childNodes.
+  const block = (old.leafId ? textParent?.parentElement : textParent) ?? beforeEntry?.domNode ?? container.childNodes[index]
+  if (block?.nodeType !== 1 || block.parentNode !== container || (block as Element).localName !== 'span') return null
+  const element = block as Element
+  if (element.getAttribute('data-node-id') !== old.blockId) return null
+  const marker = old.leafId ? element.firstElementChild : null
+  if (old.leafId && (!marker || marker !== element.firstChild || marker !== element.lastChild ||
+    marker.getAttribute(TEXT_LEAF_ATTR) !== old.leafId)) return null
+  const parent = marker ?? element
+  const text = parent.firstChild as Text | null
+  if (text?.nodeType !== 3 || text !== parent.lastChild || text.data !== oldLeaf.text ||
+    (beforeLiteralText !== text && (ESCAPED_LITERAL.test(oldLeaf.text) || beforeHtml !== old.head + oldLeaf.text + old.tail))) return null
+
+  const next = renderer.literalParagraphFrame(node, leaf)
+  if (oldLeaf.text.slice(edit.start, edit.end) !== edit.text) {
+    text.replaceData(edit.start, edit.end - edit.start, edit.text)
+  }
+  if (next.blockId && next.blockId !== old.blockId) element.setAttribute('data-node-id', next.blockId)
+  if (marker && old.leafId && next.leafId && old.leafId !== next.leafId) {
+    marker.setAttribute(TEXT_LEAF_ATTR, next.leafId)
+    rekeyPreviewTextLeaf(container, old.leafId, next.leafId, marker)
+  }
+  const key = blockKey(node, index)
+  const nextHtml = next.head + leaf.text + next.tail
+  if (runTree !== null && treeHit) {
+    cache.runTree = runTree.replaceAt(treeHit.entryIndex, {
+      ...treeHit.entry,
+      node,
+      key,
+      html: nextHtml,
+      blockKeys: [key],
+      domNode: element,
+      literalText: text,
+    })
+    cache.legacySynced = false
+  } else if (beforeLegacy) {
+    updateSparseRun(cache, beforeLegacy, { ...beforeLegacy, node, key, html: nextHtml, blockKeys: [key], literalText: text })
+  }
+  cache.renderedRoot = root.green
+  cache.renderedWindow = window
+  return { mode: 'blocks', total: count, patched: 1, windowed: true }
+}
+
 /** Reconcile a literal line edit without rendering its alignment block in full. */
 function patchEditedLines(
   container: HTMLElement, root: RedNode, renderer: HTMLRenderer, cache: PatchCache, splice: BlockSplice,
@@ -508,27 +880,121 @@ function patchEditedLines(
   const window = getBlockWindow(root)
   const count = window ? window.to - window.from : root.childCount
   if (!splice.children || cache.renderer !== renderer || cache.idMode !== HTMLRenderer.idMode ||
-    count !== cache.lastRuns.length || splice.newTo !== splice.from + 1) return null
+    splice.newTo !== splice.from + 1) return null
   const i = splice.from
   const index = i + (window?.from ?? 0)
   const oldNode = cache.renderedRoot?.childAt(index)
   const node = root.childAt(index)
-  const before = cache.lastRuns[i]
-  const element = container.childNodes[i]
-  if (!oldNode || !node || oldNode.kind !== node.kind || element?.nodeType !== 1 ||
-    before?.kind !== 'element' || before.blockFrom !== i || before.blockTo !== i + 1) return null
-  const oldLines = getBlockWindow(before.node)
+  const runTree = cache.runTree
+  const treeHit = runTree !== null && runTree.totalBlocks === count ? runTree.findByBlock(i) : null
+  const beforeEntry = treeHit?.entry
+  const beforeLegacy = runTree === null && count === cache.lastRuns.length ? cache.lastRuns[i] : undefined
+  const beforeNode = beforeEntry ? beforeEntry.node : beforeLegacy?.node
+  const beforeHtml = beforeEntry ? beforeEntry.html : beforeLegacy?.html
+  const beforeKey = beforeEntry ? beforeEntry.key : beforeLegacy?.key
+  const element = beforeEntry ? beforeEntry.domNode : container.childNodes[i]
+  if (!oldNode || !node || oldNode.kind !== node.kind || element?.nodeType !== 1 || element.parentNode !== container) return null
+  if (beforeEntry) {
+    if (beforeEntry.kind !== 'element' || beforeEntry.blockCount !== 1 || beforeEntry.hierarchicalBody) return null
+  } else if (!beforeLegacy || beforeLegacy.kind !== 'element' || beforeLegacy.blockFrom !== i || beforeLegacy.blockTo !== i + 1) {
+    return null
+  }
+  const oldLines = getBlockWindow(beforeNode!)
   const newLines = getBlockWindow(node)
   if (oldLines?.from !== newLines?.from || oldLines?.to !== newLines?.to ||
     (newLines && splice.children.oldTo !== splice.children.newTo)) return null
 
-  const fragment = renderer.renderEditedLines(node, oldNode, before.html, before.key, splice.children)
-  if (fragment === null || !patchEditableRun(container, element as Element, before.html, fragment.html, fragment)) return null
+  const fragment = renderer.renderEditedLines(node, oldNode, beforeHtml!, beforeKey!, splice.children)
+  if (fragment === null || !patchEditableRun(container, element as Element, beforeHtml!, fragment.html, fragment)) return null
   const key = blockKey(node, i)
-  updateSparseRun(cache, before, { ...before, node, key, html: fragment.html, blockKeys: [key] })
+  if (runTree !== null && treeHit) {
+    cache.runTree = runTree.replaceAt(treeHit.entryIndex, {
+      ...treeHit.entry,
+      node,
+      key,
+      html: fragment.html,
+      blockKeys: [key],
+      domNode: element,
+    })
+    cache.legacySynced = false
+  } else if (beforeLegacy) {
+    updateSparseRun(cache, beforeLegacy, { ...beforeLegacy, node, key, html: fragment.html, blockKeys: [key] })
+  }
   cache.renderedRoot = root.green
   cache.renderedWindow = window
   return { mode: 'blocks', total: count, patched: 1, windowed: true }
+}
+
+function patchParagraphTextChildren(
+  container: HTMLElement, root: RedNode, renderer: HTMLRenderer, cache: PatchCache, splice: BlockSplice,
+): PatchBlocksStats | null {
+  const edit = splice.children
+  const runTree = cache.runTree
+  const singleEntry = runTree !== null ? (runTree.entryCount === 1 ? runTree.entryAt(0)!.entry : null) : null
+  const beforeLegacy = runTree === null && cache.lastRuns.length === 1 ? cache.lastRuns[0] : null
+  const beforeNode = singleEntry ? singleEntry.node : beforeLegacy?.node
+  const beforeAnchor = singleEntry ? singleEntry.textAnchor : beforeLegacy?.textAnchor
+  if (!splice.textChildren || !edit || splice.from !== 0 || root.childCount !== 1 || (!singleEntry && !beforeLegacy) ||
+    cache.renderer !== renderer || cache.idMode !== HTMLRenderer.idMode ||
+    !renderer.supportsPlainBlockSplices() || !renderer.supportsEditableRunPatches()) return null
+  const node = root.childAt(0)
+  const element = container.firstElementChild
+  if (beforeNode!.kind !== 'paragraph' || node?.kind !== 'paragraph' ||
+    element?.localName !== 'span' || !element.classList.contains('bb-paragraph') ||
+    edit.oldTo - edit.from > 32 || edit.newTo - edit.from > 32) return null
+  const leaves = node.sliceChildren(edit.from, edit.newTo)
+  if (leaves.some(leaf => leaf.kind !== 'text' || !leaf.text || ESCAPED_LITERAL.test(leaf.text))) return null
+  const old = beforeNode!.sliceChildren(edit.from, Math.min(edit.oldTo + 1, beforeNode!.childCount))
+  if (old.length === 0) return null
+  const anchor = beforeAnchor
+  let cursor: Element | null = null
+  if (anchor?.element.parentElement === element && Math.abs(anchor.rank - edit.from) <= 32) {
+    cursor = anchor.element
+    for (let i = anchor.rank; cursor && i !== edit.from;) {
+      if (i < edit.from) { cursor = cursor.nextElementSibling; i++ }
+      else { cursor = cursor.previousElementSibling; i-- }
+    }
+  }
+  cursor ??= element.children.item(edit.from)
+  const removed: Element[] = []
+  for (let i = 0; i < old.length; i++) {
+    if (cursor?.localName !== 'span' || cursor.getAttribute(TEXT_LEAF_ATTR) !== old[i].id ||
+      cursor.textContent !== old[i].text || cursor.childNodes.length !== 1 ||
+      cursor.firstChild?.nodeType !== 3) return null
+    if (edit.from + i === edit.oldTo) break
+    removed.push(cursor)
+    cursor = cursor.nextElementSibling
+  }
+
+  const inserted = element.ownerDocument.createDocumentFragment()
+  let first = cursor
+  for (const leaf of leaves) {
+    const marker = element.ownerDocument.createElement('span')
+    marker.setAttribute(TEXT_LEAF_ATTR, leaf.id)
+    marker.textContent = leaf.text
+    if (!inserted.firstChild) first = marker
+    inserted.append(marker)
+  }
+  if (first === null) return null
+  const frame = renderer.literalParagraphFrame(node, leaves[0] ?? node.childAt(edit.from)!)
+  if (frame.blockId === null) element.removeAttribute('data-node-id')
+  else element.setAttribute('data-node-id', frame.blockId)
+  for (const marker of removed) marker.remove()
+  element.insertBefore(inserted, cursor)
+  const key = blockKey(node, 0)
+  if (runTree !== null && singleEntry) {
+    cache.runTree = runTree.replaceAt(0, {
+      ...singleEntry, html: '', node, key, blockKeys: [key], domNode: element, textAnchor: { rank: edit.from, element: first },
+    })
+    cache.legacySynced = false
+  } else if (beforeLegacy) {
+    updateSparseRun(cache, beforeLegacy, {
+      ...beforeLegacy, html: '', node, key, blockKeys: [key], textAnchor: { rank: edit.from, element: first },
+    })
+  }
+  cache.renderedRoot = root.green
+  cache.renderedWindow = getBlockWindow(root)
+  return { mode: 'blocks', total: 1, patched: 1, windowed: true }
 }
 
 /** Replace a verified interval of independent element runs, leaving its DOM anchors intact. */
@@ -642,6 +1108,1054 @@ function patchPlainBlocks(
   return { mode: 'blocks', total: count, patched, windowed: true }
 }
 
+const MAX_SPLICE_WIDEN = 64
+
+function isSameEntryUnchanged(oldEntry: RunEntry, newEntry: RunEntry): boolean {
+  if (oldEntry.kind !== newEntry.kind || oldEntry.blockCount !== newEntry.blockCount) return false
+  if (oldEntry.kind === 'none') return oldEntry.node === newEntry.node && oldEntry.key === newEntry.key
+  if (oldEntry.hierarchicalBody && oldEntry.node === newEntry.node && oldEntry.key === newEntry.key) return true
+  if (oldEntry.key !== newEntry.key || oldEntry.node !== newEntry.node || oldEntry.html !== newEntry.html) return false
+  if (oldEntry.blockCount === 1) return true
+  if (oldEntry.blockKeys.length !== newEntry.blockKeys.length) return false
+  for (let i = 0; i < oldEntry.blockKeys.length; i++) {
+    if (oldEntry.blockKeys[i] !== newEntry.blockKeys[i]) return false
+  }
+  return true
+}
+
+function shouldWidenOverEntry(entry: RunEntry, isOsu: boolean): boolean {
+  if (entry.kind !== 'element') return true
+  if (isContextSensitive(entry.node) || isNewlineNode(entry.node)) return true
+  if (isOsu && entry.node.kind === 'paragraph') return true
+  return false
+}
+
+const HIERARCHICAL_CONTAINERS: ReadonlySet<string> = new Set([
+  'box', 'boxw', 'spoilerbox', 'quote', 'center', 'left', 'right', 'notice', 'wnotice',
+])
+
+const SAFE_LEAF_PATCH_ANCESTORS: ReadonlySet<string> = new Set([
+  'paragraph', 'bold', 'italic', 'underline', 'strikethrough',
+  'color', 'font_size', 'font', 'url', 'sup', 'sub', 'inline_code',
+  'box', 'boxw', 'spoilerbox', 'quote', 'center', 'left', 'right', 'notice', 'wnotice',
+])
+
+const MIN_HIERARCHICAL_CHILDREN = 32
+const bodyIdIndices = new WeakMap<Element, Map<string, Element>>()
+
+/**
+ * O(depth) direct DOM text-leaf patcher for `splice.nestedLeaf`.
+ *
+ * When a non-bracket, non-newline edit lands strictly inside a single `text`
+ * leaf at any safe nesting depth (`[centre][size][color][i]text[/i][/color][/size][/centre]`,
+ * `[box]...[b]text[/b]...[/box]`, etc.), locates the live `<span data-bb-leaf>`
+ * in O(1) via `findPreviewTextLeafIn`, verifies the ancestor DOM chain
+ * transactionally, and applies a single `Text.replaceData` + spine ID rekey —
+ * skipping `HTMLRenderer`, `template.innerHTML`, `querySelector`, and `bodyIdIndices`.
+ */
+function patchNestedTextLeaf(
+  container: HTMLElement,
+  root: RedNode,
+  renderer: HTMLRenderer,
+  cache: PatchCache,
+  splice: BlockSplice,
+): PatchBlocksStats | null {
+  const nested = splice.nestedLeaf
+  if (!nested || splice.tailAdjusted) return null
+  if (splice.oldTo !== splice.from + 1 || splice.newTo !== splice.from + 1) return null
+  const runTree = cache.runTree
+  if (runTree === null || cache.renderer !== renderer || cache.idMode !== HTMLRenderer.idMode) return null
+  if (!renderer.supportsPlainBlockSplices() || !renderer.supportsEditableRunPatches()) return null
+
+  const window = getBlockWindow(root)
+  const count = window ? window.to - window.from : root.childCount
+  if (count !== runTree.totalBlocks) return null
+
+  const i = splice.from
+  const treeHit = runTree.findByBlock(i)
+  if (!treeHit || treeHit.entry.kind !== 'element' || treeHit.entry.blockCount !== 1) return null
+  const beforeEntry = treeHit.entry
+  const topDom = beforeEntry.domNode
+  if (!topDom || topDom.nodeType !== 1 || topDom.parentNode !== container) return null
+  const topEl = topDom as Element
+
+  const path = nested.path
+  if (path.length < 2) return null
+
+  const oldTop = beforeEntry.node
+  const newTop = root.childAt(i + (window?.from ?? 0))
+  if (!newTop) return null
+
+  // Walk the exact AST spine down to the edited text leaf.
+  const ancestors: Array<{ oldNode: RedNode; newNode: RedNode }> = []
+  let oldCur: RedNode = oldTop
+  let newCur: RedNode = newTop
+  for (let depth = 0; depth < path.length - 1; depth++) {
+    if (oldCur.kind !== newCur.kind || !SAFE_LEAF_PATCH_ANCESTORS.has(oldCur.kind)) return null
+    if (
+      oldCur.text !== newCur.text ||
+      oldCur.green.leadingWidth !== newCur.green.leadingWidth ||
+      oldCur.green.trailingWidth !== newCur.green.trailingWidth ||
+      oldCur.childCount !== newCur.childCount
+    ) {
+      return null
+    }
+    // Bare `[url]text[/url]` derives `href` from child text; formatted box titles mint fresh title node IDs.
+    if (oldCur.kind === 'url' && oldCur.text === '') return null
+    if ((oldCur.metadata?.titleNodes as unknown[] | undefined)?.length) return null
+
+    ancestors.push({ oldNode: oldCur, newNode: newCur })
+    const childIdx = path[depth + 1]
+    const nextOld = oldCur.childAt(childIdx)
+    const nextNew = newCur.childAt(childIdx)
+    if (!nextOld || !nextNew) return null
+    oldCur = nextOld
+    newCur = nextNew
+  }
+
+  const oldLeaf = oldCur
+  const newLeaf = newCur
+  if (oldLeaf.kind !== 'text' || newLeaf.kind !== 'text' || oldLeaf.childCount !== 0 || newLeaf.childCount !== 0) {
+    return null
+  }
+  const oldText = oldLeaf.text
+  const newText = newLeaf.text
+  if (!oldText || !newText || NON_DIRECT_TEXT.test(oldText) || NON_DIRECT_TEXT.test(newText)) return null
+
+  // Locate the live `<span data-bb-leaf="oldLeaf.id">` in O(1) via WeakMap cache.
+  const leafEl = findPreviewTextLeafIn(container, topEl, oldLeaf.id)
+  if (!leafEl || leafEl.localName !== 'span' || leafEl.getAttribute(TEXT_LEAF_ATTR) !== oldLeaf.id) return null
+  const textNode = leafEl.firstChild
+  if (!textNode || textNode !== leafEl.lastChild || textNode.nodeType !== 3 || (textNode as Text).data !== oldText) {
+    return null
+  }
+
+  // Transactionally verify every DOM ancestor up to `topEl` before mutating anything.
+  const idUpdates: Array<{ el: Element; oldId: string; newId: string }> = []
+  const titleUpdates: Array<{ el: Element; oldId: string; newId: string }> = []
+  let ancIdx = ancestors.length - 1
+  let curEl: Element | null = leafEl.parentElement
+  let lastMatched: Element | null = null
+  let childOldId = oldLeaf.id
+  let childNewId = newLeaf.id
+
+  while (curEl !== null && ancIdx >= 0) {
+    if (curEl.localName === 'span' && curEl.classList.contains('bb-line')) {
+      const lineId = curEl.getAttribute('data-node-id')
+      if (lineId === `${LINE_ID_PREFIX}${childOldId}` && childOldId !== childNewId) {
+        idUpdates.push({ el: curEl, oldId: lineId, newId: `${LINE_ID_PREFIX}${childNewId}` })
+      }
+      curEl = curEl.parentElement
+      continue
+    }
+    if (
+      curEl.localName === 'div' &&
+      (curEl.classList.contains('bb-box-body') || curEl.classList.contains('bbcode-box-body')) &&
+      ancestors[ancIdx].oldNode.kind !== 'center' &&
+      ancestors[ancIdx].oldNode.kind !== 'left' &&
+      ancestors[ancIdx].oldNode.kind !== 'right' &&
+      ancestors[ancIdx].oldNode.kind !== 'notice' &&
+      ancestors[ancIdx].oldNode.kind !== 'wnotice'
+    ) {
+      curEl = curEl.parentElement
+      continue
+    }
+
+    const { oldNode, newNode } = ancestors[ancIdx]
+    const liveId = curEl.getAttribute('data-node-id')
+    if (liveId !== null) {
+      if (liveId !== oldNode.id) return null
+      if (oldNode.id !== newNode.id) {
+        idUpdates.push({ el: curEl, oldId: oldNode.id, newId: newNode.id })
+      }
+    }
+    if (
+      (oldNode.kind === 'box' || oldNode.kind === 'boxw' || oldNode.kind === 'spoilerbox') &&
+      oldNode.id !== newNode.id
+    ) {
+      if (curEl.localName !== 'details') return null
+      const titleLeaf = findTitleLeafInSummary(curEl.firstElementChild, `t${oldNode.id}`)
+      if (titleLeaf) {
+        titleUpdates.push({ el: titleLeaf, oldId: `t${oldNode.id}`, newId: `t${newNode.id}` })
+      }
+    }
+
+    lastMatched = curEl
+    childOldId = oldNode.id
+    childNewId = newNode.id
+    ancIdx--
+    if (curEl === topEl) break
+    curEl = curEl.parentElement
+  }
+
+  if (ancIdx !== -1 || lastMatched !== topEl) return null
+
+  // Commit all verified updates atomically.
+  const { edit } = nested
+  ;(textNode as Text).replaceData(edit.start, edit.end - edit.start, edit.text)
+  if (oldLeaf.id !== newLeaf.id) {
+    leafEl.setAttribute(TEXT_LEAF_ATTR, newLeaf.id)
+    rekeyPreviewTextLeaf(container, oldLeaf.id, newLeaf.id, leafEl)
+  }
+  for (let k = 0; k < idUpdates.length; k++) {
+    const u = idUpdates[k]
+    u.el.setAttribute('data-node-id', u.newId)
+    const parent = u.el.parentElement
+    if (parent) {
+      const map = bodyIdIndices.get(parent)
+      if (map) {
+        map.delete(u.oldId)
+        map.set(u.newId, u.el)
+      }
+    }
+  }
+  for (let k = 0; k < titleUpdates.length; k++) {
+    const t = titleUpdates[k]
+    t.el.setAttribute(TEXT_LEAF_ATTR, t.newId)
+    rekeyPreviewTextLeaf(container, t.oldId, t.newId, t.el)
+  }
+
+  const key = blockKey(newTop, i)
+  cache.runTree = runTree.replaceAt(treeHit.entryIndex, {
+    ...beforeEntry,
+    node: newTop,
+    key,
+    html: '',
+    blockKeys: [key],
+    domNode: topEl,
+    hierarchicalBody: true,
+  })
+  cache.legacySynced = false
+  cache.renderedRoot = root.green
+  cache.renderedWindow = window
+  return { mode: 'blocks', total: count, patched: 1, windowed: true }
+}
+
+function findTitleLeafInSummary(summary: Element | null, id: string): Element | null {
+  if (!summary) return null
+  const stack: Element[] = [summary]
+  while (stack.length > 0) {
+    const cur = stack.pop()!
+    if (cur.getAttribute(TEXT_LEAF_ATTR) === id) return cur
+    for (let c = cur.firstElementChild; c; c = c.nextElementSibling) stack.push(c)
+  }
+  return null
+}
+
+function getBodyIdIndex(bodyEl: Element): Map<string, Element> {
+  let map = bodyIdIndices.get(bodyEl)
+  if (map) return map
+  map = new Map<string, Element>()
+  for (let child = bodyEl.firstElementChild; child; child = child.nextElementSibling) {
+    const id = child.getAttribute('data-node-id')
+    if (id) map.set(id, child)
+  }
+  bodyIdIndices.set(bodyEl, map)
+  return map
+}
+
+/**
+ * Hierarchical O(log C + Δ) container body patcher.
+ *
+ * Breaks the "giant container trap" (e.g. a 2,000–50,000-line rich BBCode `[box]`,
+ * `[quote]`, `[center]`, or `[notice]`): instead of re-rendering and re-morphing
+ * the entire container HTML on every keystroke inside it, locates the exact
+ * unchanged line-break boundary elements in O(1) via a lazily-indexed `data-node-id`
+ * map on the container's body element, renders ONLY the edited line slice via
+ * `renderer.renderContainerLineSlice`, and patches only those 1–3 DOM nodes in place.
+ */
+function patchHierarchicalContainer(
+  container: HTMLElement,
+  root: RedNode,
+  renderer: HTMLRenderer,
+  cache: PatchCache,
+  splice: BlockSplice,
+): PatchBlocksStats | null {
+  const edit = splice.children
+  if (!edit || splice.oldTo !== splice.from + 1 || splice.newTo !== splice.from + 1) return null
+  const runTree = cache.runTree
+  if (runTree === null || cache.renderer !== renderer || cache.idMode !== HTMLRenderer.idMode ||
+    !renderer.supportsHierarchicalContainerPatch()) return null
+
+  const window = getBlockWindow(root)
+  const count = window ? window.to - window.from : root.childCount
+  if (count !== runTree.totalBlocks) return null
+
+  const i = splice.from
+  const treeHit = runTree.findByBlock(i)
+  if (!treeHit || treeHit.entry.kind !== 'element' || treeHit.entry.blockCount !== 1) return null
+  const beforeEntry = treeHit.entry
+  const el = beforeEntry.domNode
+  if (!el || el.nodeType !== 1 || el.parentNode !== container) return null
+  const element = el as Element
+
+  const node = root.childAt(i + (window?.from ?? 0))
+  const oldNode = beforeEntry.node
+  if (!node || !HIERARCHICAL_CONTAINERS.has(node.kind) || oldNode.kind !== node.kind) return null
+  if (node.childCount < MIN_HIERARCHICAL_CHILDREN) return null
+  if (oldNode.text !== node.text ||
+    oldNode.green.leadingWidth !== node.green.leadingWidth ||
+    oldNode.green.trailingWidth !== node.green.trailingWidth) return null
+
+  const delta = edit.newTo - edit.oldTo
+  if (node.childCount !== oldNode.childCount + delta) return null
+  if (node.green.childAt(node.childCount - 1)?.kind === 'box_tail' ||
+    oldNode.green.childAt(oldNode.childCount - 1)?.kind === 'box_tail') return null
+
+  // Resolve the body element and optional fixed header node (titled quote).
+  let bodyEl: Element | null = null
+  let headerNode: Node | null = null
+  let titleLeaf: Element | null = null
+  const oldId = oldNode.id
+  const newId = node.id
+
+  if (node.kind === 'box' || node.kind === 'boxw' || node.kind === 'spoilerbox') {
+    if (element.localName !== 'details' || element.childElementCount !== 2) return null
+    const candidate = element.lastElementChild
+    if (!candidate || candidate.localName !== 'div' ||
+      (!candidate.classList.contains('bbcode-box-body') && !candidate.classList.contains('bb-box-body'))) return null
+    bodyEl = candidate
+    if (oldId && newId && oldId !== newId) {
+      titleLeaf = findTitleLeafInSummary(element.firstElementChild, `t${oldId}`)
+    }
+  } else if (node.kind === 'quote') {
+    if (element.localName !== 'blockquote') return null
+    bodyEl = element
+    const hasSource = !!(node.metadata?.source || node.text)
+    if (hasSource) {
+      const first = element.firstElementChild
+      if (!first || first.localName !== 'div') return null
+      headerNode = first
+    }
+  } else {
+    if (element.localName !== 'div') return null
+    bodyEl = element
+  }
+
+  if (element.getAttribute('data-node-id') !== oldId) return null
+
+  const idMap = getBodyIdIndex(bodyEl)
+  const totalChildren = node.childCount
+
+  // 1. Expand [edit.from, edit.newTo) to enclosing `breaksLine` boundaries.
+  let cFrom = Math.max(0, Math.min(edit.from, totalChildren))
+  let cNewTo = Math.max(cFrom, Math.min(edit.newTo, totalChildren))
+
+  const widenLeftToBreak = (): boolean => {
+    let steps = 0
+    while (cFrom > 0 && !breaksLine(node.green.childAt(cFrom - 1)!.kind)) {
+      cFrom--
+      if (++steps > 64) return false
+    }
+    return true
+  }
+  const widenRightToBreak = (): boolean => {
+    let steps = 0
+    while (cNewTo < totalChildren && !breaksLine(node.green.childAt(cNewTo)!.kind)) {
+      cNewTo++
+      if (++steps > 64) return false
+    }
+    return true
+  }
+
+  if (!widenLeftToBreak() || !widenRightToBreak()) return null
+
+  // 2. Locate exact unchanged left & right DOM anchors in O(1) via `idMap`.
+  let leftDom: Node | null = headerNode
+  let foundLeft = false
+  for (let tries = 0; tries < 16; tries++) {
+    if (cFrom === 0) {
+      leftDom = headerNode
+      foundLeft = true
+      break
+    }
+    const anchorIdx = cFrom - 1
+    const leftChild = node.childAt(anchorIdx)
+    const oldLeftChild = oldNode.childAt(anchorIdx)
+    if (leftChild && leftChild === oldLeftChild) {
+      const cand = idMap.get(leftChild.id)
+      if (cand && cand.parentElement === bodyEl) {
+        leftDom = cand
+        foundLeft = true
+        break
+      }
+    }
+    cFrom = anchorIdx
+    if (!widenLeftToBreak()) return null
+  }
+  if (!foundLeft) return null
+
+  let rightDom: Node | null = null
+  let foundRight = false
+  for (let tries = 0; tries < 16; tries++) {
+    const cOldTo = cNewTo - delta
+    if (cNewTo >= totalChildren) {
+      if (cOldTo !== oldNode.childCount) return null
+      rightDom = null
+      foundRight = true
+      break
+    }
+    const rightChild = node.childAt(cNewTo)
+    const oldRightChild = oldNode.childAt(cOldTo)
+    if (rightChild && rightChild === oldRightChild) {
+      const cand = idMap.get(rightChild.id)
+      if (cand && cand.parentElement === bodyEl) {
+        rightDom = cand
+        foundRight = true
+        break
+      }
+    }
+    cNewTo++
+    if (!widenRightToBreak()) return null
+  }
+  if (!foundRight) return null
+
+  if (cNewTo - cFrom > 256) return null
+
+  // 3. Collect the exact live DOM nodes strictly between `leftDom` and `rightDom` BEFORE mutating.
+  const oldSpanNodes: Node[] = []
+  let cursor: Node | null = leftDom ? leftDom.nextSibling : bodyEl.firstChild
+  let reachedRight = false
+  while (cursor !== null) {
+    if (cursor === rightDom) {
+      reachedRight = true
+      break
+    }
+    oldSpanNodes.push(cursor)
+    if (oldSpanNodes.length > 512) return null
+    cursor = cursor.nextSibling
+  }
+  if (rightDom !== null && !reachedRight) return null
+
+  // 3b. Zero-parse fast path: single `<span class="bb-line">` with structurally identical inline children
+  //     (updates only the edited Text leaf + rekeyed IDs directly — skips HTML render AND `template.innerHTML`!).
+  const cOldToFinal = cNewTo - delta
+  let patchedDirectly = false
+  if (
+    delta === 0 &&
+    cNewTo > cFrom &&
+    oldSpanNodes.length === 1 &&
+    oldSpanNodes[0].nodeType === 1 &&
+    renderer.supportsPlainBlockSplices() &&
+    renderer.supportsEditableRunPatches()
+  ) {
+    const liveLine = oldSpanNodes[0] as Element
+    if (liveLine.localName === 'span' && liveLine.classList.contains('bb-line')) {
+      const oldSlice = oldNode.sliceChildren(cFrom, cOldToFinal)
+      const newSlice = node.sliceChildren(cFrom, cNewTo)
+      if (
+        oldSlice.length === newSlice.length &&
+        liveLine.childNodes.length === newSlice.length &&
+        !newSlice.some(c => breaksLine(c.kind)) &&
+        liveLine.getAttribute('data-node-id') === `${LINE_ID_PREFIX}${oldSlice[0].id}`
+      ) {
+        const ops: InlinePatchOp[] = []
+        let ok = true
+        for (let k = 0; k < newSlice.length; k++) {
+          if (oldSlice[k] === newSlice[k]) continue
+          if (!verifyInlineStructure(oldSlice[k], newSlice[k], liveLine.childNodes[k], ops)) {
+            ok = false
+            break
+          }
+        }
+        if (ok) {
+          commitInlineOps(container, ops)
+          const prevLineId = `${LINE_ID_PREFIX}${oldSlice[0].id}`
+          const nextLineId = `${LINE_ID_PREFIX}${newSlice[0].id}`
+          if (prevLineId !== nextLineId) {
+            idMap.delete(prevLineId)
+            liveLine.setAttribute('data-node-id', nextLineId)
+            idMap.set(nextLineId, liveLine)
+          }
+          patchedDirectly = true
+        }
+      }
+    } else if (
+      cNewTo - cFrom === 1 &&
+      cOldToFinal - cFrom === 1 &&
+      !breaksLine(node.green.childAt(cFrom)!.kind)
+    ) {
+      const oldChild = oldNode.childAt(cFrom)!
+      const newChild = node.childAt(cFrom)!
+      if (liveLine.getAttribute('data-node-id') === oldChild.id) {
+        const ops: InlinePatchOp[] = []
+        if (verifyInlineStructure(oldChild, newChild, liveLine, ops)) {
+          commitInlineOps(container, ops)
+          if (oldChild.id !== newChild.id) {
+            idMap.delete(oldChild.id)
+            idMap.set(newChild.id, liveLine)
+          }
+          patchedDirectly = true
+        }
+      }
+    }
+  }
+
+  if (!patchedDirectly) {
+    // 4. Render ONLY the edited line slice [cFrom, cNewTo) — O(log C + Δ).
+    const fragHtml = renderer.renderContainerLineSlice(node, cFrom, cNewTo)
+    if (fragHtml === null) return null
+
+    const template = bodyEl.ownerDocument.createElement('template')
+    template.innerHTML = fragHtml
+    const newSpanNodes = Array.from(template.content.childNodes)
+
+    // 5. Commit DOM splice & maintain `idMap` in O(Δ).
+    if (
+      oldSpanNodes.length === 1 &&
+      newSpanNodes.length === 1 &&
+      oldSpanNodes[0].nodeType === 1 &&
+      newSpanNodes[0].nodeType === 1 &&
+      (oldSpanNodes[0] as Element).tagName === (newSpanNodes[0] as Element).tagName
+    ) {
+      const liveEl = oldSpanNodes[0] as Element
+      const freshEl = newSpanNodes[0] as Element
+      const prevLineId = liveEl.getAttribute('data-node-id')
+      if (prevLineId) idMap.delete(prevLineId)
+      morphTemplateElement(liveEl, freshEl)
+      const nextLineId = liveEl.getAttribute('data-node-id')
+      if (nextLineId) idMap.set(nextLineId, liveEl)
+    } else {
+      for (let k = 0; k < oldSpanNodes.length; k++) {
+        const oldN = oldSpanNodes[k]
+        if (oldN.nodeType === 1) {
+          const oid = (oldN as Element).getAttribute('data-node-id')
+          if (oid) idMap.delete(oid)
+        }
+        bodyEl.removeChild(oldN)
+      }
+      for (let k = 0; k < newSpanNodes.length; k++) {
+        const newN = newSpanNodes[k]
+        if (newN.nodeType === 1) {
+          const nid = (newN as Element).getAttribute('data-node-id')
+          if (nid) idMap.set(nid, newN as Element)
+        }
+      }
+      bodyEl.insertBefore(template.content, rightDom)
+    }
+  }
+
+  // Update container wrapper id & box title leaf id (preserving <details open>).
+  if (newId && newId !== oldId) {
+    element.setAttribute('data-node-id', newId)
+    if (titleLeaf) {
+      titleLeaf.setAttribute(TEXT_LEAF_ATTR, `t${newId}`)
+      rekeyPreviewTextLeaf(container, `t${oldId}`, `t${newId}`, titleLeaf)
+    }
+  }
+
+  const key = blockKey(node, i)
+  cache.runTree = runTree.replaceAt(treeHit.entryIndex, {
+    ...beforeEntry,
+    node,
+    key,
+    html: '',
+    blockKeys: [key],
+    domNode: element,
+    hierarchicalBody: true,
+  })
+  cache.legacySynced = false
+  cache.renderedRoot = root.green
+  cache.renderedWindow = window
+  return { mode: 'blocks', total: count, patched: 1, windowed: true }
+}
+
+function applyRunTreeSplice(
+  container: HTMLElement,
+  root: RedNode,
+  renderer: HTMLRenderer,
+  runTree: RunSumTree,
+  windowFrom: number,
+  targetTotal: number,
+  oldSpliceFrom: number,
+  oldSpliceTo: number,
+  newSpliceFrom: number,
+  newSpliceTo: number,
+  isOsu: boolean,
+  minAllowedBFrom = 0,
+): { nextTree: RunSumTree; patched: number } | null {
+  const oldTotal = runTree.totalBlocks
+
+  // 1. Expand block splice by ±1 for sibling context, then snap to whole RunEntry
+  //    boundaries and absorb adjacent text/none/context-sensitive entries.
+  let bFrom = Math.max(0, oldSpliceFrom - 1)
+  let bOldTo = Math.min(oldTotal, oldSpliceTo + 1)
+
+  let eFrom: number
+  if (bFrom >= oldTotal) {
+    eFrom = runTree.entryCount
+    bFrom = oldTotal
+  } else {
+    const startHit = runTree.findByBlock(bFrom)
+    if (!startHit) return null
+    eFrom = startHit.entryIndex
+    bFrom = startHit.blockStart
+  }
+  let widenedLeft = 0
+  while (eFrom > 0) {
+    const prev = runTree.entryAt(eFrom - 1)!.entry
+    if (!shouldWidenOverEntry(prev, isOsu)) break
+    if (++widenedLeft > MAX_SPLICE_WIDEN) return null
+    eFrom--
+    bFrom -= prev.blockCount
+  }
+  if (bFrom < minAllowedBFrom) return null
+
+  let eOldTo: number
+  if (bOldTo >= oldTotal) {
+    eOldTo = runTree.entryCount
+    bOldTo = oldTotal
+  } else {
+    const endHit = runTree.findByBlock(bOldTo)
+    if (!endHit) return null
+    if (bOldTo > endHit.blockStart) {
+      eOldTo = endHit.entryIndex + 1
+      bOldTo = endHit.blockStart + endHit.entry.blockCount
+    } else {
+      eOldTo = endHit.entryIndex
+      bOldTo = endHit.blockStart
+    }
+  }
+  let widenedRight = 0
+  while (eOldTo < runTree.entryCount) {
+    const next = runTree.entryAt(eOldTo)!.entry
+    if (!shouldWidenOverEntry(next, isOsu)) break
+    if (++widenedRight > MAX_SPLICE_WIDEN) return null
+    eOldTo++
+    bOldTo += next.blockCount
+  }
+
+  const bNewFrom = newSpliceFrom - (oldSpliceFrom - bFrom)
+  const bNewTo = newSpliceTo + (bOldTo - oldSpliceTo)
+  if (bNewFrom < 0 || bNewTo < bNewFrom || bNewTo > targetTotal) return null
+
+  // 2. Fetch ONLY the affected slices from RedSumTree and RunSumTree: O(log B + Δ).
+  const oldEntries = runTree.sliceEntries(eFrom, eOldTo)
+  const newBlocks = root.sliceChildren(windowFrom + bNewFrom, windowFrom + bNewTo)
+
+  // Map unchanged single-block RedNodes inside the window to avoid re-rendering them.
+  const oldBySingleNode = new Map<RedNode, RunEntry>()
+  for (let i = 0; i < oldEntries.length; i++) {
+    const e = oldEntries[i]
+    if (e.blockCount === 1 && !oldBySingleNode.has(e.node)) {
+      oldBySingleNode.set(e.node, e)
+    }
+  }
+
+  // 3. Build new RunEntries for ONLY the affected slice.
+  const newEntries: RunEntry[] = []
+  let textRun: RunEntry | null = null
+  for (let i = 0; i < newBlocks.length; i++) {
+    const node = newBlocks[i]
+    const localBlockIdx = bNewFrom + i
+    const key = blockKey(node, localBlockIdx)
+    const cached = oldBySingleNode.get(node)
+    if (cached && !isContextSensitive(node)) {
+      if (cached.kind === 'none') {
+        textRun = null
+        newEntries.push({
+          key,
+          kind: 'none',
+          blockCount: 1,
+          domCount: 0,
+          html: '',
+          blockKeys: [key],
+          node,
+          domNode: null,
+        })
+        continue
+      }
+      if (cached.kind === 'element') {
+        textRun = null
+        newEntries.push({
+          key,
+          kind: 'element',
+          blockCount: 1,
+          domCount: 1,
+          html: cached.html,
+          blockKeys: [key],
+          node,
+          domNode: null,
+          literalText: cached.literalText,
+          hierarchicalBody: cached.hierarchicalBody,
+        })
+        continue
+      }
+    }
+    const html = renderer.render(node)
+    const kind = classifyHtml(html)
+    if (kind === 'none') {
+      textRun = null
+      newEntries.push({
+        key,
+        kind: 'none',
+        blockCount: 1,
+        domCount: 0,
+        html: '',
+        blockKeys: [key],
+        node,
+        domNode: null,
+      })
+    } else if (kind === 'element') {
+      textRun = null
+      newEntries.push({
+        key,
+        kind: 'element',
+        blockCount: 1,
+        domCount: 1,
+        html,
+        blockKeys: [key],
+        node,
+        domNode: null,
+      })
+    } else if (textRun) {
+      textRun.html += html
+      textRun.blockCount++
+      textRun.blockKeys.push(key)
+      ;(textRun.blockNodes ??= [textRun.node]).push(node)
+    } else {
+      textRun = {
+        key,
+        kind: 'text',
+        blockCount: 1,
+        domCount: 1,
+        html,
+        blockKeys: [key],
+        node,
+        domNode: null,
+      }
+      newEntries.push(textRun)
+    }
+  }
+
+  // 4. Trim identical prefix and suffix entries so untouched neighbors keep their DOM untouched.
+  let lead = 0
+  const maxLead = Math.min(oldEntries.length, newEntries.length)
+  while (lead < maxLead && isSameEntryUnchanged(oldEntries[lead], newEntries[lead])) {
+    newEntries[lead].domNode = oldEntries[lead].domNode
+    newEntries[lead].literalText = oldEntries[lead].literalText
+    newEntries[lead].hierarchicalBody = oldEntries[lead].hierarchicalBody
+    lead++
+  }
+
+  let trail = 0
+  const maxTrail = Math.min(oldEntries.length - lead, newEntries.length - lead)
+  while (
+    trail < maxTrail &&
+    isSameEntryUnchanged(
+      oldEntries[oldEntries.length - 1 - trail],
+      newEntries[newEntries.length - 1 - trail],
+    )
+  ) {
+    const o = oldEntries[oldEntries.length - 1 - trail]
+    const n = newEntries[newEntries.length - 1 - trail]
+    n.domNode = o.domNode
+    n.literalText = o.literalText
+    n.hierarchicalBody = o.hierarchicalBody
+    trail++
+  }
+
+  if (lead + trail === oldEntries.length && lead + trail === newEntries.length) {
+    return { nextTree: runTree, patched: 0 }
+  }
+
+  const oldMid = oldEntries.slice(lead, oldEntries.length - trail)
+  const newMid = newEntries.slice(lead, newEntries.length - trail)
+
+  // 5. Locate exact DOM anchor immediately after `oldMid` in O(log_64 B).
+  let afterDom: Node | null = null
+  for (let i = oldEntries.length - trail; i < oldEntries.length; i++) {
+    if (oldEntries[i].domCount > 0) {
+      afterDom = oldEntries[i].domNode
+      break
+    }
+  }
+  if (afterDom === null) afterDom = runTree.findNextDomNode(eOldTo)
+  if (afterDom !== null && afterDom.parentNode !== container) return null
+
+  const oldDomEntries: RunEntry[] = []
+  for (let i = 0; i < oldMid.length; i++) {
+    const e = oldMid[i]
+    if (e.domCount > 0) {
+      if (e.domNode === null || e.domNode.parentNode !== container) return null
+      oldDomEntries.push(e)
+    }
+  }
+  const newDomEntries: RunEntry[] = []
+  for (let i = 0; i < newMid.length; i++) {
+    if (newMid[i].domCount > 0) newDomEntries.push(newMid[i])
+  }
+
+  // 6. Fast batch path for pure bulk inserts / replaces with many new element runs (e.g. large paste).
+  const oldRunByKey = new Map<string, RunEntry>()
+  const oldRunByNode = new Map<RedNode, RunEntry>()
+  const oldDomByKey = new Map<string, Node>()
+  const oldDomByNode = new Map<RedNode, Node>()
+  for (let i = 0; i < oldDomEntries.length; i++) {
+    const e = oldDomEntries[i]
+    oldRunByKey.set(e.key, e)
+    oldDomByKey.set(e.key, e.domNode!)
+    if (!oldRunByNode.has(e.node)) {
+      oldRunByNode.set(e.node, e)
+      oldDomByNode.set(e.node, e.domNode!)
+    }
+  }
+
+  const newKeySet = new Set<string>()
+  const newByNode = new Map<RedNode, RunEntry>()
+  for (let i = 0; i < newDomEntries.length; i++) {
+    const e = newDomEntries[i]
+    newKeySet.add(e.key)
+    if (!newByNode.has(e.node)) newByNode.set(e.node, e)
+  }
+
+  let hasAnySurvivor = false
+  for (let i = 0; i < oldDomEntries.length; i++) {
+    if (newKeySet.has(oldDomEntries[i].key) || newByNode.has(oldDomEntries[i].node)) {
+      hasAnySurvivor = true
+      break
+    }
+  }
+
+  let patched = 0
+
+  // Bulk batch-template path: when inserting >= 8 brand-new element runs with zero survivors
+  // (e.g. pasting 64–4000 blocks), one <template> parse beats N separate parses.
+  if (
+    !hasAnySurvivor &&
+    newDomEntries.length >= 8 &&
+    newDomEntries.every(e => e.kind === 'element')
+  ) {
+    let html = ''
+    for (let i = 0; i < newDomEntries.length; i++) html += newDomEntries[i].html
+    const template = container.ownerDocument.createElement('template')
+    template.innerHTML = html
+    const fragKids = template.content.childNodes
+    if (fragKids.length !== newDomEntries.length) throw new ReshapedRunError()
+    for (let i = 0; i < newDomEntries.length; i++) {
+      const node = fragKids[i]
+      if (node.nodeType !== 1) throw new ReshapedRunError()
+      const tag = renderedTag(newDomEntries[i].html)
+      if (tag !== null && (node as Element).tagName.toUpperCase() !== tag) throw new ReshapedRunError()
+      newDomEntries[i].domNode = node
+    }
+    for (let i = 0; i < oldDomEntries.length; i++) {
+      container.removeChild(oldDomEntries[i].domNode!)
+    }
+    container.insertBefore(template.content, afterDom)
+    patched = newDomEntries.length + oldDomEntries.length
+  } else {
+    // Scoped keyed reconcile with orphan adoption (preserves <details open> and in-place morphing).
+    const adopted = adoptOrphanRuns(
+      oldDomEntries,
+      (idx) => oldDomEntries[idx].domNode,
+      newDomEntries,
+      (run) => newKeySet.has(run.key) || newByNode.has(run.node),
+      (run) => oldRunByKey.has(run.key) || oldRunByNode.has(run.node),
+    )
+    for (const [oldIdx, run] of adopted) {
+      const old = oldDomEntries[oldIdx]
+      oldDomByKey.set(run.key, old.domNode!)
+      oldRunByKey.set(run.key, old)
+    }
+
+    const removed = new Set<Node>()
+    for (let i = 0; i < oldDomEntries.length; i++) {
+      const e = oldDomEntries[i]
+      if (newKeySet.has(e.key) || newByNode.has(e.node) || adopted.has(i)) continue
+      const dom = e.domNode!
+      if (!removed.has(dom)) {
+        removed.add(dom)
+        container.removeChild(dom)
+        patched++
+      }
+    }
+
+    let cursor: Node | null = null
+    for (let i = 0; i < oldDomEntries.length; i++) {
+      const dom = oldDomEntries[i].domNode!
+      if (!removed.has(dom)) {
+        cursor = dom
+        break
+      }
+    }
+    if (cursor === null) cursor = afterDom
+
+    for (let i = 0; i < newDomEntries.length; i++) {
+      const run = newDomEntries[i]
+      const prev = oldRunByKey.get(run.key) ?? oldRunByNode.get(run.node)
+      const element = oldDomByKey.get(run.key) ?? oldDomByNode.get(run.node)
+
+      if (!element) {
+        const fresh = nodeFromHtml(run.html)
+        container.insertBefore(fresh, cursor)
+        run.domNode = fresh
+        patched++
+        continue
+      }
+
+      if (element !== cursor) {
+        container.insertBefore(element, cursor)
+      } else {
+        cursor = cursor?.nextSibling ?? null
+      }
+
+      if (prev && !prev.hierarchicalBody && prev.blockKeys.length === run.blockKeys.length && prev.html === run.html) {
+        run.domNode = element
+        continue
+      }
+
+      run.domNode = updateRunContent(container, element, run, renderer, prev?.hierarchicalBody ? undefined : prev)
+      patched++
+    }
+
+    // Safety net for any leftover nodes before `afterDom`.
+    let tail = cursor
+    while (tail !== afterDom && tail !== null) {
+      const next = tail.nextSibling
+      container.removeChild(tail)
+      tail = next
+    }
+  }
+
+  const nextTree = runTree.splice(eFrom + lead, eOldTo - trail, newMid)
+  if (!isRunTreeDomSynced(container, nextTree)) {
+    throw new ReshapedRunError()
+  }
+  return { nextTree, patched }
+}
+
+/**
+ * O(log_64 E) live DOM boundary verification for `RunSumTree`.
+ *
+ * Avoids touching `container.childNodes.length` on every keystroke, which
+ * invalidates and rebuilds live `NodeList` arrays in O(M) across large
+ * containers (both in jsdom after descendant text/attr mutations and in
+ * browsers after direct-child splices).
+ */
+function isRunTreeDomSynced(container: HTMLElement, runTree: RunSumTree): boolean {
+  const domCount = runTree.totalDom
+  const first = container.firstChild
+  if (domCount === 0) return first === null
+  if (first === null) return false
+  const expectedFirst = runTree.firstDom()
+  if (expectedFirst === null || first !== expectedFirst) return false
+  const last = container.lastChild
+  if (domCount === 1) return last === first
+  const expectedLast = runTree.lastDom()
+  if (expectedLast === null || last !== expectedLast || first === last) return false
+  if (domCount === 2) return first.nextSibling === last
+  return true
+}
+
+/**
+ * Universal O(log_64 B + Δ) splice reconciler backed by `RunSumTree`.
+ *
+ * Works for BOTH plain and rich BBCode documents (`[b]`, `[color]`, `[box]`,
+ * `[quote]`, `[url]`, `'none'` swallowed newlines, merged bare-text runs)
+ * without EVER flattening `rootNode.children`, rebuilding `keys[]` / `PatchRun[]`,
+ * or walking `container.childNodes[i]`.
+ */
+function patchRichBlockSplice(
+  container: HTMLElement,
+  root: RedNode,
+  renderer: HTMLRenderer,
+  cache: PatchCache,
+  splice: BlockSplice,
+): PatchBlocksStats | null {
+  const runTree = cache.runTree
+  if (runTree === null || cache.renderer !== renderer || cache.idMode !== HTMLRenderer.idMode ||
+    !renderer.supportsRichBlockSplices()) return null
+  const window = getBlockWindow(root)
+  const windowFrom = window?.from ?? 0
+  const newTotal = window ? window.to - window.from : root.childCount
+  const oldTotal = runTree.totalBlocks
+  const delta = splice.newTo - splice.oldTo
+  const postEditTotal = oldTotal + delta
+  if (newTotal !== postEditTotal && !splice.tailAdjusted) return null
+  if (!isRunTreeDomSynced(container, runTree)) return null
+
+  // No-op splice (e.g. offscreen edit outside mounted viewport window).
+  if (newTotal === postEditTotal && splice.from === splice.oldTo && splice.from === splice.newTo) {
+    cache.renderedRoot = root.green
+    cache.renderedWindow = window
+    return { mode: 'blocks', total: newTotal, patched: 0, windowed: true }
+  }
+
+  if (splice.oldTo - splice.from > 8192 || splice.newTo - splice.from > 8192) return null
+
+  const isOsu = renderer.isOsuDialect()
+  let curTree = runTree
+  let totalPatched = 0
+
+  if (newTotal === postEditTotal) {
+    const res = applyRunTreeSplice(
+      container, root, renderer, curTree, windowFrom, newTotal,
+      splice.from, splice.oldTo, splice.from, splice.newTo, isOsu,
+    )
+    if (!res) return null
+    curTree = res.nextTree
+    totalPatched = res.patched
+  } else if (newTotal < postEditTotal) {
+    // Fixed-chunk viewport pushed a few blocks off its bottom edge after an
+    // insertion: trim the bottom tail first (preserves pre-edit indices), then
+    // apply the edit splice. If they overlap, coalesce into one splice.
+    const oldTailCut = newTotal - delta
+    if (oldTailCut < splice.oldTo) return null
+    if (oldTailCut <= splice.oldTo + 2) {
+      const merged = applyRunTreeSplice(
+        container, root, renderer, curTree, windowFrom, newTotal,
+        splice.from, oldTotal, splice.from, newTotal, isOsu,
+      )
+      if (!merged) return null
+      curTree = merged.nextTree
+      totalPatched = merged.patched
+    } else {
+      const trimmed = applyRunTreeSplice(
+        container, root, renderer, curTree, windowFrom, newTotal,
+        oldTailCut, oldTotal, newTotal, newTotal, isOsu, splice.oldTo,
+      )
+      if (!trimmed) return null
+      curTree = trimmed.nextTree
+      totalPatched += trimmed.patched
+      const edited = applyRunTreeSplice(
+        container, root, renderer, curTree, windowFrom, newTotal,
+        splice.from, splice.oldTo, splice.from, splice.newTo, isOsu,
+      )
+      if (!edited) throw new ReshapedRunError()
+      curTree = edited.nextTree
+      totalPatched += edited.patched
+    }
+  } else {
+    // Fixed-chunk viewport pulled a few blocks into its bottom edge after a
+    // deletion: apply the edit splice first, then append the newly exposed tail.
+    const edited = applyRunTreeSplice(
+      container, root, renderer, curTree, windowFrom, newTotal,
+      splice.from, splice.oldTo, splice.from, splice.newTo, isOsu,
+    )
+    if (!edited) return null
+    curTree = edited.nextTree
+    totalPatched += edited.patched
+    const appended = applyRunTreeSplice(
+      container, root, renderer, curTree, windowFrom, newTotal,
+      postEditTotal, postEditTotal, postEditTotal, newTotal, isOsu,
+    )
+    if (!appended) throw new ReshapedRunError()
+    curTree = appended.nextTree
+    totalPatched += appended.patched
+  }
+
+  if (curTree.totalBlocks !== newTotal || container.childNodes.length !== curTree.totalDom) {
+    throw new ReshapedRunError()
+  }
+
+  cache.runTree = curTree
+  cache.legacySynced = false
+  cache.renderedRoot = root.green
+  cache.renderedWindow = window
+  return { mode: 'blocks', total: newTotal, patched: totalPatched, windowed: true }
+}
+
 /** Full rebuild of the container from the whole tree. */
 function fullRebuild(
   container: HTMLElement,
@@ -673,7 +2187,17 @@ function fullRebuild(
   }))
   // A run list the DOM does not mirror is no base to patch from: forget it, so
   // the desync guard sends the next patch here again.
-  if (!domMirrorsRuns(container, cache.lastRuns)) cache.lastRuns = []
+  if (!domMirrorsRuns(container, cache.lastRuns)) {
+    cache.lastRuns = []
+    cache.runTree = null
+  } else {
+    const entries = buildRunEntriesFromDom(container, blocks, keys, (_node, key) => ({
+      html: cache.lastHtml.get(key)!,
+      kind: cache.lastClass.get(key)!,
+    }))
+    cache.runTree = RunSumTree.fromEntries(entries)
+  }
+  cache.legacySynced = true
   recordSnapshot(cache, rootNode, renderer)
   return { mode: 'full', total: blocks.length, patched: blocks.length }
 }
@@ -880,6 +2404,13 @@ function reconcileKeyed(
 
   cache.lastKeys = keys
   cache.lastRuns = runs
+  cache.runTree = RunSumTree.fromEntries(
+    buildRunEntriesFromDom(container, blocks, keys, (_node, key) => ({
+      html: cache.lastHtml.get(key) ?? '',
+      kind: cache.lastClass.get(key) ?? 'none',
+    })),
+  )
+  cache.legacySynced = true
   recordSnapshot(cache, rootNode, renderer)
   return { mode: 'blocks', total: keys.length, patched }
 }
@@ -1331,8 +2862,22 @@ function reconcileWindowed(
 
   cache.lastKeys = keys
   cache.lastRuns = runs
+  cache.runTree = RunSumTree.fromEntries(
+    buildRunEntriesFromDom(container, blocks, keys, (_node, key) => ({
+      html: cache.lastHtml.get(key) ?? '',
+      kind: cache.lastClass.get(key) ?? 'none',
+    })),
+  )
+  cache.legacySynced = true
   recordSnapshot(cache, rootNode, renderer)
   return { mode: 'blocks', total: keys.length, patched, windowed: true }
+}
+
+function hasSingleTextAnchor(cache: PatchCache): boolean {
+  if (cache.runTree !== null) {
+    return cache.runTree.entryCount === 1 && cache.runTree.entryAt(0)!.entry.textAnchor !== undefined
+  }
+  return cache.lastRuns.length === 1 && cache.lastRuns[0].textAnchor !== undefined
 }
 
 /**
@@ -1358,6 +2903,8 @@ export function patchBlocksInto(
     cache.lastKeys = []
     cache.lastKeySet = new Set()
     cache.lastRuns = []
+    cache.runTree = null
+    cache.legacySynced = true
     cache.renderedRoot = null
     cache.renderedWindow = undefined
     cache.renderer = null
@@ -1372,9 +2919,18 @@ export function patchBlocksInto(
 
   // DOM out of sync with the cache (a host replaced the innerHTML behind our
   // back, or a run rendered to a different node count than last time).
-  if (container.childNodes.length !== cache.lastRuns.length) {
-    bpTrace({ why: 'desync', kids: container.childNodes.length, runs: cache.lastRuns.length })
-    return fullRebuild(container, rootNode, renderer, cache)
+  if (cache.runTree !== null) {
+    if (!isRunTreeDomSynced(container, cache.runTree)) {
+      bpTrace({ why: 'desync', kids: container.childNodes.length, runs: cache.runTree.totalDom })
+      return fullRebuild(container, rootNode, renderer, cache)
+    }
+  } else {
+    const expectedDom = cache.lastRuns.length
+    const desynced = expectedDom === 0 ? container.firstChild !== null : container.childNodes.length !== expectedDom
+    if (desynced) {
+      bpTrace({ why: 'desync', kids: container.childNodes.length, runs: expectedDom })
+      return fullRebuild(container, rootNode, renderer, cache)
+    }
   }
 
   // The edited region, when the model told us (explicitly, or attached to the
@@ -1386,19 +2942,70 @@ export function patchBlocksInto(
       : (rootNode as RedNode & { __changeRange?: TextChangeRange | null }).__changeRange ?? undefined
   if (change) {
     const mounted = getBlockWindow(rootNode)
+    const painted = cache.renderedWindow
+    const sameWindow = mounted?.from === painted?.from && mounted?.to === painted?.to
+    if (mounted && painted && cache.renderer === renderer && cache.idMode === HTMLRenderer.idMode && cache.renderedRoot) {
+      const plain = isPlainDocument(rootNode.green)
+      const literal = sameWindow && hasOnlyLiteralEditsSince(rootNode.green, cache.renderedRoot, mounted)
+      const shifted = literal
+        ? mounted
+        : rebaseBlockWindow(rootNode.green, cache.renderedRoot, painted, plain ? 0 : 1)
+      if (shifted?.from === mounted.from && shifted.to === mounted.to && (literal || plain || !renderer.isOsuDialect())) {
+        cache.renderedRoot = rootNode.green
+        cache.renderedWindow = mounted
+        bpTrace({ why: literal ? 'offscreen-literal-edits' : 'offscreen-block-splices' })
+        const total = cache.runTree !== null ? cache.runTree.totalBlocks : cache.lastRuns.length
+        return { mode: 'blocks', total, patched: 0, windowed: true }
+      }
+    }
     const splice = getMountedBlockSplice(rootNode, cache.renderedRoot, cache.renderedWindow)
     if (splice) {
       try {
+        const text = patchParagraphTextChildren(container, rootNode, renderer, cache, splice)
+        if (text !== null) return text
+        if (hasSingleTextAnchor(cache)) {
+          return fullRebuild(container, rootNode, renderer, cache)
+        }
+        if (
+          splice.nestedLeaf &&
+          (Boolean(mounted) ||
+            rootNode.childCount >= (options.minWindowedBlocks ?? MIN_WINDOWED_BLOCKS) ||
+            (rootNode.childAt(splice.from)?.childCount ?? 0) >= MIN_HIERARCHICAL_CHILDREN)
+        ) {
+          const leaf = patchNestedTextLeaf(container, rootNode, renderer, cache, splice)
+          if (leaf !== null) {
+            bpTrace({ why: 'nested-text-leaf' })
+            return leaf
+          }
+        }
+        const literal = patchLiteralParagraph(container, rootNode, renderer, cache, splice)
+        if (literal !== null) {
+          bpTrace({ why: 'literal-paragraph' })
+          return literal
+        }
         const lines = patchEditedLines(container, rootNode, renderer, cache, splice)
         if (lines !== null) {
           bpTrace({ why: 'line-splice' })
           return lines
         }
+        const hierarchical = patchHierarchicalContainer(container, rootNode, renderer, cache, splice)
+        if (hierarchical !== null) {
+          bpTrace({ why: 'hierarchical-container' })
+          return hierarchical
+        }
         if (mounted || rootNode.childCount >= (options.minWindowedBlocks ?? MIN_WINDOWED_BLOCKS)) {
-          const local = patchPlainBlocks(container, rootNode, renderer, cache, splice)
+          const local = patchRichBlockSplice(container, rootNode, renderer, cache, splice)
           if (local !== null) {
             bpTrace({ why: 'block-splice' })
             return local
+          }
+          if (ensureLegacySynced(cache)) {
+            const plain = patchPlainBlocks(container, rootNode, renderer, cache, splice)
+            if (plain !== null) {
+              cache.runTree = null
+              bpTrace({ why: 'block-splice' })
+              return plain
+            }
           }
         }
       } catch (err) {
@@ -1406,7 +3013,12 @@ export function patchBlocksInto(
         return fullRebuild(container, rootNode, renderer, cache)
       }
     }
-    const sameWindow = mounted?.from === cache.renderedWindow?.from && mounted?.to === cache.renderedWindow?.to
+    if (hasSingleTextAnchor(cache)) {
+      return fullRebuild(container, rootNode, renderer, cache)
+    }
+    if (!ensureLegacySynced(cache)) {
+      return fullRebuild(container, rootNode, renderer, cache)
+    }
     const windowed = sameWindow ? reconcileWindowed(container, rootNode, change, renderer, cache, options) : null
     if (windowed) {
       bpTrace({ why: windowed.windowed ? 'windowed' : 'reshaped' })
@@ -1414,6 +3026,12 @@ export function patchBlocksInto(
     }
     bpTrace({ why: 'windowed-declinado' })
   } else {
+    if (hasSingleTextAnchor(cache)) {
+      return fullRebuild(container, rootNode, renderer, cache)
+    }
+    if (!ensureLegacySynced(cache)) {
+      return fullRebuild(container, rootNode, renderer, cache)
+    }
     bpTrace({ why: 'sin-changeRange' })
   }
 

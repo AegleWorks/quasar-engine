@@ -1,7 +1,7 @@
 import type { RootParseCheckpoint } from '../BBCode/Parser'
 
-interface Piece {
-  points: readonly RootParseCheckpoint[]
+interface Piece<T> {
+  points: readonly T[]
   from: number
   to: number
   shift: number
@@ -9,24 +9,24 @@ interface Piece {
 
 const MAX_PIECES = 24
 
-function pointAt(piece: Piece, index: number): RootParseCheckpoint {
+function pointAt<T extends { offset: number }>(piece: Piece<T>, index: number): T {
   const point = piece.points[index]
   return piece.shift === 0 ? point : { ...point, offset: point.offset + piece.shift }
 }
 
 /** Sorted root checkpoints in shared slices with relative suffix shifts. */
-export class ParseCheckpoints {
+export class ParseCheckpoints<T extends { offset: number } = RootParseCheckpoint> {
   readonly count: number
 
-  private constructor(private readonly pieces: readonly Piece[], readonly registryVersion: number) {
+  private constructor(private readonly pieces: readonly Piece<T>[], readonly registryVersion: number) {
     this.count = pieces.reduce((sum, piece) => sum + piece.to - piece.from, 0)
   }
 
-  static from(points: readonly RootParseCheckpoint[], registryVersion: number): ParseCheckpoints {
+  static from<T extends { offset: number }>(points: readonly T[], registryVersion: number): ParseCheckpoints<T> {
     return new ParseCheckpoints(points.length ? [{ points, from: 0, to: points.length, shift: 0 }] : [], registryVersion)
   }
 
-  at(index: number): RootParseCheckpoint | undefined {
+  at(index: number): T | undefined {
     if (index < 0) return undefined
     for (const piece of this.pieces) {
       const size = piece.to - piece.from
@@ -57,7 +57,7 @@ export class ParseCheckpoints {
     return index
   }
 
-  private appendRange(target: Piece[], from: number, to: number, shift: number): void {
+  private appendRange(target: Piece<T>[], from: number, to: number, shift: number): void {
     let index = 0
     for (const piece of this.pieces) {
       const left = Math.max(piece.from, piece.from + from - index)
@@ -76,14 +76,14 @@ export class ParseCheckpoints {
     }
   }
 
-  replace(from: number, to: number, inserted: readonly RootParseCheckpoint[], delta: number): ParseCheckpoints {
-    const pieces: Piece[] = []
+  replace(from: number, to: number, inserted: readonly T[], delta: number): ParseCheckpoints<T> {
+    const pieces: Piece<T>[] = []
     this.appendRange(pieces, 0, from, 0)
     if (inserted.length) pieces.push({ points: inserted, from: 0, to: inserted.length, shift: 0 })
     this.appendRange(pieces, to, this.count, delta)
     if (pieces.length <= MAX_PIECES) return new ParseCheckpoints(pieces, this.registryVersion)
 
-    const points: RootParseCheckpoint[] = []
+    const points: T[] = []
     for (const piece of pieces) {
       for (let i = piece.from; i < piece.to; i++) points.push(pointAt(piece, i))
     }

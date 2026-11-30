@@ -32,12 +32,13 @@ import {
   type SourceSpan,
 } from '../Incremental/IncrementalParser'
 import { ChangeTracker } from '../Incremental/ChangeTracker'
-import { recordBlockSplice } from '../Incremental/BlockSplice'
+import { recordBlockSplice, type BlockSplice } from '../Incremental/BlockSplice'
+import { isParsedRoot, markParsedRoot } from '../Syntax/PlainBlocks'
 import { commonPrefixSuffix } from '../Utils/textDiff'
 import { EditedText, type SourceReader } from '../Source/EditedText'
 import type { TextChange, TextChangeRange } from '../Incremental/ChangeTracker'
 import { SemanticAnalyzer } from '../Semantic/SemanticAnalyzer'
-import type { AnalyzeResult, Validator } from '../Semantic/SemanticAnalyzer'
+import type { AnalyzeResult, RevisionDiagnostics, Validator } from '../Semantic/SemanticAnalyzer'
 import { Transaction } from '../Transactions/Transaction'
 import type { Operation } from '../Types/operations'
 import { UndoManager } from '../Transactions/UndoManager'
@@ -82,6 +83,17 @@ import { applyEditsToSource } from '../Edits/applyEdits'
  */
 const VALIDATE_TREES =
   typeof process !== 'undefined' && process.env?.QUASAR_VALIDATE_TREES === '1'
+
+interface SavedRevisionAnalysis {
+  state: RevisionDiagnostics
+  result: AnalyzeResult
+}
+
+interface ReplayRevision {
+  source: SourceReader
+  root: RedNode
+  analysis?: SavedRevisionAnalysis
+}
 
 export interface DocumentModelOptions {
   /** Initial source text */
@@ -153,6 +165,16 @@ export class DocumentModel {
   private _redRoot: RedNode | null = null
   private _greenRoot: GreenNode | null = null
   private _version: number = 0
+  private applyingChangeBatch = false
+  /** One recent structural revision pair. Its trees share the untouched branches. */
+  private replay: {
+    before: ReplayRevision
+    after: ReplayRevision
+    forward: TextChange
+    reverse: TextChange
+    splice: BlockSplice
+    registryVersion: number
+  } | undefined
 
   // ── Subsystems ──
   readonly tagRegistry: TagRegistry
@@ -169,6 +191,7 @@ export class DocumentModel {
   // ── State ──
   private _diagnostics: DiagnosticCollection | null = null
   private _lastAnalyzeResult: AnalyzeResult | null = null
+  private restoredAnalysis: SavedRevisionAnalysis | undefined
   /**
    * The document `version` the last analysis describes.
    *
@@ -262,6 +285,16 @@ export class DocumentModel {
     return this._source
   }
 
+  /** PieceTree / string reader for O(log P) slicing without forcing full materialization. */
+  get sourceReader(): SourceReader {
+    return this.sourceValue
+  }
+
+  /** Current UTF-16 source length in O(1), without flattening an active PieceTree. */
+  get sourceLength(): number {
+    return this.sourceValue.length
+  }
+
   get language(): string {
     return this._language
   }
@@ -269,15 +302,15 @@ export class DocumentModel {
   /**
    * The current source as a line-indexed snapshot.
    *
-   * Rebuilt lazily when `source` changes and kept otherwise, so repeated
+   * Rebuilt lazily when `sourceValue` changes and kept otherwise, so repeated
    * `positionAt` calls — one per visible diagnostic in an error panel — scan
-   * the document once, not once each. The index is immutable; holding it after
-   * an edit keeps the old text alive but never lies about the new one, because
-   * a different `source` string produces a different `SourceText`.
+   * the document once, not once each. When `sourceValue` is a PieceTree
+   * ({@link EditedText}), line/column lookups stay O(log P) across edits
+   * without flattening or rescanning the base buffer.
    */
   get sourceText(): SourceText {
-    if (this._sourceText === null || this._sourceText.text !== this._source) {
-      this._sourceText = new SourceText(this._source)
+    if (this._sourceText === null || this._sourceText.reader !== this.sourceValue) {
+      this._sourceText = new SourceText(this.sourceValue)
     }
     return this._sourceText
   }
@@ -353,6 +386,10 @@ export class DocumentModel {
     this.rebuildFor(source)
   }
 
+  protected rebuildFromGreen(source: string, green: GreenNode): void {
+    this.rebuildFor(source, undefined, green)
+  }
+
   /**
    * `rebuild`, saying why when an edit led here: an edit the incremental
    * parser could not splice (or a model built without it) still announces
@@ -360,7 +397,9 @@ export class DocumentModel {
    * echo apart whichever path the edit took. `kind` stays `'full_rebuild'`:
    * the tree was rebuilt, not spliced.
    */
-  private rebuildFor(source: string, cause?: { change: TextChange; origin: string }): void {
+  private rebuildFor(source: string, cause?: { change: TextChange; origin: string }, green?: GreenNode): void {
+    this.replay = undefined
+    this.restoredAnalysis = undefined
     const oldRoot = this._redRoot
     // Analysis runs synchronously below; a debounced pass queued by an
     // earlier edit would only re-announce it.
@@ -371,8 +410,8 @@ export class DocumentModel {
     this._pendingAnalyze = null
 
     // Parse via the tree builder (overridable by language-specific parser)
-    this._source = source
-    this._greenRoot = this.parseToGreen(source)
+    this.sourceValue = source.length >= 8192 ? EditedText.from(source) : source
+    this._greenRoot = green ?? this.parseToGreen(source)
     this._redRoot = this.buildRedFromGreen(this._greenRoot)
     // A rebuild is not an edit: there is no "changed region" to reconcile
     // incrementally, so the range is cleared and the preview falls back to its
@@ -393,6 +432,8 @@ export class DocumentModel {
     }
     if (VALIDATE_TREES) this.validateTree('rebuild')
     this._version++
+
+    if (this.applyingChangeBatch) return
 
     // Run semantic analysis
     if (this._options.autoAnalyze) {
@@ -538,11 +579,151 @@ export class DocumentModel {
    * a collaboration layer can tell its own echo apart from user edits — the
    * classic infinite-loop bug when wiring a CRDT. See `QuasarCollab.MD`.
    */
-  applyChange(change: TextChange, origin: string = 'local', resultingSource?: string): void {
+  /**
+   * Incrementally pre-warm line-offset and bracket-depth indexes inside an
+   * idle time budget (`maxMs`, default 6 ms) so subsequent structural edits
+   * and `positionAt()` calls pay 0 ms cold-index overhead.
+   *
+   * Returns `true` when all indexes are warm for the current revision, or
+   * `false` when more idle slices remain.
+   */
+  prewarmIndexes(maxMs = 6): boolean {
+    const start = performance.now()
+    const reader = this.sourceValue
+    if (reader instanceof EditedText) {
+      reader.prewarmLineIndex()
+    }
+    const green = this._greenRoot
+    if (!green) return true
+    if (this.incrementalParser.isBracketIndexWarm(green)) return true
+    const remaining = Math.max(0.5, maxMs - (performance.now() - start))
+    return this.incrementalParser.prewarmBrackets(green, reader, remaining)
+  }
+
+  applyChange(change: TextChange, origin: string = 'local', resultingSource?: SourceReader): void {
+    if (typeof resultingSource === 'string' && this.replayKnownChange(change, resultingSource, origin)) return
+    this.applyExactChange(change, origin, resultingSource)
+  }
+
+  /** Restore a previously parsed adjacent revision after verifying the exact source. */
+  replayKnownChange(change: TextChange, source: string, origin = 'local'): boolean {
+    const replay = this.replay
+    const live = this._redRoot
+    if (!replay || !live || !isParsedRoot(live) || replay.registryVersion !== this.tagRegistry.version) return false
+    const forwards = live.green === replay.before.root.green
+    const from = forwards ? replay.before : replay.after
+    const to = forwards ? replay.after : replay.before
+    const expected = forwards ? replay.forward : replay.reverse
+    if (live.green !== from.root.green || change.start !== expected.start || change.end !== expected.end ||
+      change.text.length !== expected.text.length || source.length !== to.source.length ||
+      source !== to.source.toString() || !isParsedRoot(to.root)) return false
+    const body = to.root.redTree
+    if (!body) return false
+
+    // Wide children resync their offsets and parent lazily. Publish a fresh
+    // root so that subscribers never see an old render or an old change range.
+    const root = new RedNode(to.root.green, { kind: to.root.kind, metadata: to.root.metadata, start: 0, id: to.root.id })
+    root.initSumTree(body)
+    markParsedRoot(root)
+    const { from: block, oldTo, newTo } = replay.splice
+    recordBlockSplice(root, live.green, { from: block, oldTo: forwards ? oldTo : newTo, newTo: forwards ? newTo : oldTo })
+    this.sourceValue = source.length >= 8192 ? EditedText.from(source) : source
+    this._greenRoot = root.green
+    this._redRoot = root
+    this._lastChangeRange = { start: expected.start, end: expected.start + expected.text.length, endOld: expected.end }
+    this._attachChangeRange(root)
+    this.lastReparsePath = 'revision_replay'
+    this.lastReparseFallbackReason = null
+    this.lastReparseIsolation = null
+    this.lastReparseTimings = null
+    this.lastReparseWindow = null
+    this._analysisWindow = null
+    this._analysisWindowBroken = true
+    this.changeTracker.track(expected)
+    this._version++
+    this.restoredAnalysis = undefined
+    const analysis = to.analysis
+    if (analysis && !this.applyingChangeBatch && this.semanticAnalyzer.revisionDiagnosticsAreCurrent(analysis.state)) {
+      this.semanticAnalyzer.restoreRevisionDiagnostics(analysis.state, root)
+      this.restoredAnalysis = analysis
+      this._lastAnalyzeResult = analysis.result
+      this._diagnostics = analysis.result.diagnostics
+      this._analyzedVersion = this._version
+    }
+    if (VALIDATE_TREES) this.validateTree('revision replay')
+    this.afterTextChange(live, expected, origin)
+    return true
+  }
+
+  /** Offset edits are sequential, each relative to the version made by the previous edit. */
+  protected applyChangeBatch(
+    changes: readonly TextChange[], baseVersion: number, origin: string, expectedSource?: SourceReader,
+  ): boolean {
+    if (baseVersion !== this._version || this.applyingChangeBatch) return false
+    let source = this.sourceValue
+    const sources: SourceReader[] = []
+    let envelope: TextChangeRange | null = null
+    for (const change of changes) {
+      if (!Number.isInteger(change.start) || !Number.isInteger(change.end) ||
+        change.start < 0 || change.end < change.start || change.end > source.length) return false
+      const end = change.start + change.text.length
+      const delta = end - change.end
+      envelope = envelope ? {
+        start: Math.min(envelope.start, change.start),
+        endOld: envelope.endOld + Math.max(0, change.end - envelope.end),
+        end: change.end <= envelope.end ? Math.max(end, envelope.end + delta) : end,
+      } : { start: change.start, end, endOld: change.end }
+      source = EditedText.replace(source, change.start, change.end, change.text, 256)
+      sources.push(source)
+    }
+    if (expectedSource !== undefined) {
+      if (typeof expectedSource === 'string') {
+        if (source.toString() !== expectedSource) return false
+      } else {
+        if (source.length !== expectedSource.length) return false
+        if (envelope) {
+          const checkStart = envelope.start
+          const checkEnd = envelope.end
+          if (source.slice(checkStart, checkEnd) !== expectedSource.slice(checkStart, checkEnd)) return false
+          if (checkStart > 0 && source.charCodeAt(checkStart - 1) !== expectedSource.charCodeAt(checkStart - 1)) return false
+          if (checkEnd < source.length && source.charCodeAt(checkEnd) !== expectedSource.charCodeAt(checkEnd)) return false
+        }
+      }
+    }
+    if (!envelope) return true
+
     const oldRoot = this._redRoot
+    const oldSource = this.sourceValue
+    this.applyingChangeBatch = true
+    try {
+      for (let i = 0; i < changes.length; i++) {
+        this.applyExactChange(changes[i], origin, i === changes.length - 1 ? expectedSource ?? sources[i] : sources[i])
+      }
+    } catch (error) {
+      this.rebuildFor(oldSource.toString())
+      this._version = baseVersion
+      throw error
+    } finally {
+      this.applyingChangeBatch = false
+    }
+    for (const change of changes) this.changeTracker.track(change)
+    this._version = baseVersion + 1
+    this._lastChangeRange = envelope
+    this._attachChangeRange(this._redRoot)
+    this.afterTextChange(oldRoot, {
+      start: envelope.start, end: envelope.endOld,
+      text: this.events.hasListeners('document_changed') || this.events.recordHistory
+        ? this.sourceValue.slice(envelope.start, envelope.end) : '',
+    }, origin, changes)
+    return true
+  }
+
+  private applyExactChange(change: TextChange, origin: string, resultingSource?: SourceReader): void {
+    const oldRoot = this._redRoot
+    this.replay = undefined
 
     // Track the change
-    this.changeTracker.track(change)
+    if (!this.applyingChangeBatch) this.changeTracker.track(change)
 
     // The edit range, in both coordinate systems. `change.end` is the OLD
     // end; `start + change.text.length` is the NEW end after the splice.
@@ -567,7 +748,7 @@ export class DocumentModel {
     const removedText = (validRange ? reader : this._source).slice(change.start, change.end)
     const concatenated = change.start + change.text.length + (reader.length - change.end)
     if (resultingSource !== undefined && resultingSource.length === concatenated) {
-      this._source = resultingSource
+      this.sourceValue = resultingSource
     } else if (validRange && this._options.incremental && reader.length >= 8192) {
       this.sourceValue = EditedText.replace(reader, change.start, change.end, change.text)
     } else {
@@ -612,6 +793,16 @@ export class DocumentModel {
         this.lastReparseWindow = result.window
         if (reuse.adopted > 0 && result.blockSplice) {
           recordBlockSplice(result.red, this._greenRoot, result.blockSplice)
+          if (!this.applyingChangeBatch && oldRoot?.redTree && result.red.redTree && isParsedRoot(oldRoot) &&
+            isParsedRoot(result.red) && result.blockSplice.oldTo !== result.blockSplice.newTo &&
+            Math.max(change.text.length, removedText.length) >= 8192) {
+            this.replay = {
+              before: { source: reader, root: oldRoot, analysis: this.captureRevisionAnalysis(oldRoot) },
+              after: { source: this.sourceValue, root: result.red },
+              forward: { ...change }, reverse: { start: change.start, end: change.start + change.text.length, text: removedText },
+              splice: result.blockSplice, registryVersion: this.tagRegistry.version,
+            }
+          }
         }
         this._greenRoot = result.green
         this._redRoot = result.red
@@ -647,6 +838,7 @@ export class DocumentModel {
             result.window,
           )
         }
+        this.restoredAnalysis = undefined
         this._version++
         // The incremental path resolved: the range stays attached to the new
         // root so the preview can find the edited region.
@@ -669,7 +861,7 @@ export class DocumentModel {
     // report.
     if (VALIDATE_TREES) this.validateTree('incremental reparse')
 
-    this.afterTextChange(oldRoot, change, origin)
+    if (!this.applyingChangeBatch) this.afterTextChange(oldRoot, change, origin)
   }
 
   /**
@@ -703,7 +895,7 @@ export class DocumentModel {
     }
     this._pendingAnalyze = null
 
-    this._source = source
+    this.sourceValue = source.length >= 8192 ? EditedText.from(source) : source
     this._greenRoot = green
     // A caller that already built the red tree by REUSING untouched subtrees
     // hands it over: those nodes keep their ids, and the only new nodes are
@@ -739,18 +931,29 @@ export class DocumentModel {
    * Shared by the incremental path and `adoptTextLeafSplice` so the two
    * cannot disagree about ordering or about `nodeMatch`.
    */
-  private afterTextChange(oldRoot: RedNode | null, change: TextChange, origin: string): void {
+  private afterTextChange(oldRoot: RedNode | null, change: TextChange, origin: string, changes?: readonly TextChange[]): void {
     if (this.events.hasListeners('document_changed') || this.events.recordHistory) {
-      this.events.emit({
+      const reader = this.sourceValue
+      const event: Record<string, unknown> = {
         type: 'document_changed',
         kind: 'text_changed',
         version: this._version,
-        source: this._source,
         nodeMatch: null,
         change,
+        ...(changes ? { changes } : {}),
         origin,
         timestamp: Date.now(),
-      })
+      }
+      if (typeof reader === 'string') {
+        event.source = reader
+      } else {
+        Object.defineProperty(event, 'source', {
+          enumerable: true,
+          configurable: true,
+          get: () => reader.toString(),
+        })
+      }
+      this.events.emit(event as unknown as DocumentEvent)
     }
 
     if (this._analyzeTimeout) {
@@ -1007,6 +1210,8 @@ export class DocumentModel {
     if (!this._redRoot) {
       throw new Error('Cannot analyze: no document loaded')
     }
+    if (this.restoredAnalysis && this.hasRestoredDiagnostics) return this.restoredAnalysis.result
+    this.restoredAnalysis = undefined
     if (
       this._lastAnalyzeResult !== null &&
       this._analyzedVersion === this._version &&
@@ -1040,6 +1245,13 @@ export class DocumentModel {
       window: result.window,
     }
     this._analyzedVersion = this._version
+    if (this.replay) {
+      const { before, after } = this.replay
+      const revision = this._redRoot.green === before.root.green ? before : after
+      if (this._redRoot.redTree === revision.root.redTree) {
+        revision.analysis = this.captureRevisionAnalysis(this._redRoot)
+      }
+    }
 
     // Attaching diagnostics to nodes used to happen here, and needed an id→node
     // Map of the whole document to do it — a second full walk plus 1736
@@ -1049,6 +1261,18 @@ export class DocumentModel {
     // solving a problem created by separating the two steps.
 
     return this._lastAnalyzeResult
+  }
+
+  get hasRestoredDiagnostics(): boolean {
+    return this.restoredAnalysis !== undefined && this._analyzedVersion === this._version &&
+      this.semanticAnalyzer.revisionDiagnosticsAreCurrent(this.restoredAnalysis.state)
+  }
+
+  private captureRevisionAnalysis(root: RedNode): SavedRevisionAnalysis | undefined {
+    if (this._analyzedVersion !== this._version || !this._lastAnalyzeResult) return
+    if (this.hasRestoredDiagnostics) return this.restoredAnalysis
+    const state = this.semanticAnalyzer.captureRevisionDiagnostics(root)
+    if (state) return { state, result: this._lastAnalyzeResult }
   }
 
   /**

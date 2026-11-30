@@ -24,19 +24,27 @@
  */
 
 import { DocumentModel, type DocumentModelOptions } from '../Model/DocumentModel'
+import type { SourceReader } from '../Source/EditedText'
 import type { ReparseParseOptions } from '../Incremental/IncrementalParser'
 import { GreenNodePool, type InterningMode } from '../Syntax/GreenNodePool'
 import { GreenNode, greenLeaf } from '../Syntax/GreenNode'
 import { RedNode } from '../Syntax/RedNode'
 import { isParsedRoot, markParsedRoot } from '../Syntax/PlainBlocks'
-import { greenToRedNode, greenToRedNodeReusing, type BBCodeDialect } from './BBCodeToGreenNode'
+import { greenToRedNode, greenToRedNodeReusing, tagToNodeKind, type BBCodeDialect } from './BBCodeToGreenNode'
+import { rememberNeutralTag } from './FrameCheckpoints'
 import { parseTokensToGreen, type ParseOptions, type RootParseCheckpoint } from './Parser'
-import { createBBCodeScanner } from '../Lexer/BBCodeLexer'
+import { createBBCodeScanner, isRawBBCodeToken } from '../Lexer/BBCodeLexer'
 import { BBCodeExporter } from '../Visitors/BBCodeExporter'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import { renderBBCode, renderBBCodeMany, type BBCodeRenderOptions } from './BBCodeBatch'
+import { compileLiteralBBCodePages, openBBCodePages, pageCheckpoints, type BBCodePages } from './BBCodePages'
+import type { TextChange } from '../Incremental/ChangeTracker'
+import { rememberBracketParagraph } from '../Incremental/BracketParagraph'
+import { rememberQuoteCloseRun } from '../Incremental/restartFrameEdit'
 
 export interface BBCodeDocumentModelOptions extends DocumentModelOptions {
+  /** Optional sidecar for the exact source this model is opening. */
+  compiledPages?: BBCodePages
   /** Source BBCode text to parse */
   source?: string
   /** Language identifier (default: 'bbcode') */
@@ -114,7 +122,15 @@ export class BBCodeDocumentModel extends DocumentModel {
     this.semanticAnalyzer.dialect = this._dialect
     this._interner = options.interning ? GreenNodePool.create(options.interning) : null
     if (options.source) {
-      this.rebuild(options.source)
+      const restored = options.compiledPages && this.pageTree(options.compiledPages, options.source)
+      if (restored) {
+        if (this.recordCheckpoints && options.source.startsWith('[')) {
+          rememberBracketParagraph(restored, options.source)
+          rememberQuoteCloseRun(restored, options.source)
+        }
+        this.rebuildFromGreen(options.source, restored)
+      } else this.rebuild(options.source)
+      if (this.greenRoot) this.incrementalParser.warmBracketParagraph(this.greenRoot, options.source)
     }
   }
 
@@ -128,6 +144,11 @@ export class BBCodeDocumentModel extends DocumentModel {
 
   get root(): RedNode | null {
     return this.redRoot
+  }
+
+  /** Apply a sequence of exact edits as one document revision and one event. */
+  applyChanges(changes: readonly TextChange[], baseVersion: number, origin = 'local', expectedSource?: SourceReader): boolean {
+    return this.applyChangeBatch(changes, baseVersion, origin, expectedSource)
   }
 
   toHTML(renderer?: HTMLRenderer): string {
@@ -168,9 +189,34 @@ export class BBCodeDocumentModel extends DocumentModel {
    */
   protected parseToGreen(source: string, options?: ReparseParseOptions): GreenNode {
     try {
+      if (options?.neutralTag) {
+        const name = /^\[([A-Za-z0-9_*-]+)[^\[\]\r\n]*\]$/.exec(source)?.[1]?.toLowerCase()
+        if (!name || tagToNodeKind(name, this._dialect) !== 'custom' || this._extraTags?.has(name)) {
+          return new GreenNode('document', '')
+        }
+        const leaf = greenLeaf('text', source)
+        rememberNeutralTag(leaf)
+        return leaf
+      }
+      if (this._pairing === 'quasar' && !this._interner && !options?.frameResume && options?.normalizeParagraphs !== false &&
+        !options?.depth && options?.checkpoint?.initialAutoClosed == null) {
+        const pages = compileLiteralBBCodePages(source, this._dialect)
+        const literal = pages && this.pageTree(pages, source, options)
+        if (literal) return literal
+      }
       // 1. Lex: BBCode text → tokens (with explicit newline tokens)
       // A cursor, not an array: see `createBBCodeScanner`.
       const tokens = createBBCodeScanner(source, { pairing: this._pairing })
+      const resume = options?.frameResume
+      let unsafe = false
+      const input = resume ? {
+        next() {
+          const token = tokens.next()
+          if (token && (isRawBBCodeToken(token) || (token.kind === 'open' && token.tag === 'code') ||
+            (token.kind === 'text' && token.value === '['))) unsafe = true
+          return token
+        },
+      } : tokens
 
       // Plugin tags reach the parser here. Memoized against the registry's
       // version: with no plugins (the common case) this is one integer
@@ -185,7 +231,7 @@ export class BBCodeDocumentModel extends DocumentModel {
         options === undefined && this.recordCheckpoints && source.length >= 8192 ? [] : undefined
       const state: ParseOptions['parseStateOut'] = options?.checkpoint?.output ??
         (checkpoints && { stackDepthAtEnd: 0, endAutoClosed: null, rootCheckpoints: checkpoints })
-      const green = parseTokensToGreen(tokens, source, {
+      const green = parseTokensToGreen(input, source, {
         strictMode: this._strictMode,
         dialect: this._dialect,
         normalizeParagraphs: options?.normalizeParagraphs ?? true,
@@ -194,16 +240,44 @@ export class BBCodeDocumentModel extends DocumentModel {
         extraTags: this._extraTags ?? undefined,
         pairing: this._pairing,
         initialAutoClosed: options?.checkpoint?.initialAutoClosed ?? undefined,
+        frameCheckpoints: !this._interner && (checkpoints !== undefined || resume !== undefined),
+        frameResume: resume,
         parseStateOut: state,
       })
 
+      if (resume && unsafe) {
+        resume.matched = false
+        resume.outgoingOverflow = undefined
+      }
       if (checkpoints) this.incrementalParser.rememberCheckpoints(green, checkpoints, this.tagRegistry.version)
+      if (checkpoints) this.incrementalParser.rememberFrameVersion(green, this.tagRegistry.version)
+      if (checkpoints && !this._interner) rememberBracketParagraph(green, source)
+      if (checkpoints && !this._interner) rememberQuoteCloseRun(green, source)
       return green
     } catch (error) {
       console.warn('[BBCodeDocumentModel] Parse error:', error)
       // Fallback: preserve source as a text node
       return greenLeaf('text', source)
     }
+  }
+
+  private pageTree(pages: BBCodePages, source: string, options?: ReparseParseOptions): GreenNode | undefined {
+    if (this._pairing !== 'quasar' || this._interner ||
+      (pages.mixed && (this._strictMode || this.tagRegistry.customTags()))) return undefined
+    const root = openBBCodePages(pages, source, this._dialect)
+    if (!root) return undefined
+    const state = options?.checkpoint?.output
+    if (state) {
+      state.stackDepthAtEnd = 0
+      state.endAutoClosed = null
+      if (state.rootCheckpoints) {
+        for (const mark of pageCheckpoints(pages)) state.rootCheckpoints.push(mark)
+      }
+    } else if (!options && this.recordCheckpoints) {
+      this.incrementalParser.rememberDeferredCheckpoints(root, () => pageCheckpoints(pages), this.tagRegistry.version)
+      this.incrementalParser.rememberFrameVersion(root, this.tagRegistry.version)
+    }
+    return root
   }
 
   /**

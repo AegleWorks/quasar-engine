@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { BracketDepthIndex } from '../BracketIndex'
+import { EditedText } from '../../Source/EditedText'
 
 /**
  * The index replaces a scan, so the property is the scan's answer: for every
@@ -85,6 +86,22 @@ const MIN_DOC = 20_000
 const MAX_DOC = 100_000
 
 describe('BracketDepthIndex', () => {
+  it('finds matching closers beyond a superblock after a width-only edit', () => {
+    const run = 150_000
+    const source = '['.repeat(run) + ']'.repeat(run) + '[[z'
+    const index = new BracketDepthIndex()
+    index.rebuild(source)
+    const at = 50_003
+    const inserted = 'name'
+    const next = EditedText.replace(source, at, at, inserted)
+    index.applyChange(next, at, at, inserted.length, true)
+    for (const position of [0, 4095, at - 1, at, run - 1]) {
+      const open = position >= at ? position + inserted.length : position
+      expect(index.matchingClose(next, open)).toBe(run * 2 - position - 1 + inserted.length)
+    }
+    expect(index.matchingClose(next, run * 2 + inserted.length)).toBe(-1)
+  })
+
   it('rebuild agrees with the scan at every offset', () => {
     const rand = mulberry32(11)
     for (const size of [0, 1, 7, 4095, 4096, 4097, 20_000]) {

@@ -50,9 +50,11 @@ import {
   type OsuTitleEvent,
 } from './osuPairing'
 import { greenNode, type GreenNode } from '../Syntax/GreenNode'
-import { spliceGreen, type SpineStep } from '../Syntax/greenEdit'
+import { spliceGreen, withChildrenSpliced, type SpineStep } from '../Syntax/greenEdit'
 import type { RedNode } from '../Syntax/RedNode'
-import type { TextChangeRange } from '../Incremental/ChangeTracker'
+import { EditedText, type SourceReader } from '../Source/EditedText'
+import { recordBlockSplice, recordExactGreenSplice, type BlockSplice } from '../Incremental/BlockSplice'
+import type { TextChange, TextChangeRange } from '../Incremental/ChangeTracker'
 
 /**
  * Ancestor kinds whose text content participates in osu! pairing, URL/email
@@ -130,105 +132,110 @@ const UNSAFE_NEWLINE_ANCESTORS: ReadonlySet<string> = new Set([
  *    at root/paragraph or inside single-line tags): split the 1 `text` leaf
  *    into `[text(before), spacing(1), text(after)]` in O(depth).
  */
-function trySpliceProseGreen(
-  oldRoot: RedNode,
-  oldSource: string,
-  newSource: string,
-): { green: GreenNode; change: TextChangeRange } | null {
-  const oldLen = oldSource.length
-  const newLen = newSource.length
-  const [start, oldEnd, newEnd] = findChangedSpan(oldSource, newSource)
-  const removed = oldSource.slice(start, oldEnd)
-  const inserted = newSource.slice(start, newEnd)
+interface FastProseSplice {
+  green: GreenNode
+  change: TextChangeRange
+  blockSplice: BlockSplice
+}
 
+/**
+ * SumTree-native O(depth * log_64 B) prose + inline-Enter fast-path for `OsuPreviewTree`.
+ * Never flattens `RedNode.children` or `GreenNode.children` and emits an exact `BlockSplice`
+ * so `reconcileRedSumTree` and `BlockPatcher` stay O(log B + Δ) end-to-end.
+ */
+function trySpliceProseGreenCore(
+  oldRoot: RedNode,
+  start: number,
+  oldEnd: number,
+  removed: string,
+  inserted: string,
+  oldLen: number,
+  newLen: number,
+): FastProseSplice | null {
   const isSingleNewlineInsert = removed.length === 0 && (inserted === '\n' || inserted === '\r\n')
   if (!isSingleNewlineInsert && (SYNTAX_CHAR_RE.test(removed) || SYNTAX_CHAR_RE.test(inserted))) return null
 
-  // Descend from oldRoot to the unique leaf containing `[start, oldEnd]`.
-  // Using `findChildAt` / binary search over child ranges stays O(depth * log N).
+  // Descend from oldRoot to the unique leaf containing `[start, oldEnd]` using
+  // GreenNode's O(log_64 B) SumTree/chunked width index — ZERO `.children` flatten.
   const spine: SpineStep[] = []
   let node: RedNode = oldRoot
+  let nodeStart = oldRoot.range.start
   let probe = start
-  if (probe > 0 && probe === oldEnd && probe >= oldRoot.range.end) probe = oldRoot.range.end - 1
+  const rootEnd = nodeStart + oldRoot.green.width
+  if (probe > 0 && probe === oldEnd && probe >= rootEnd) probe = rootEnd - 1
 
-  while (node.children.length > 0) {
-    const kids = node.children
-    // Binary search for child whose range contains `probe` (or ends at `probe` for pure insertion at leaf tail).
-    let lo = 0
-    let hi = kids.length - 1
-    let idx = -1
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1
-      const c = kids[mid]
-      if (probe < c.range.start) {
-        hi = mid - 1
-      } else if (probe > c.range.end || (probe === c.range.end && oldEnd > c.range.end)) {
-        lo = mid + 1
-      } else if (probe === c.range.end && mid + 1 < kids.length && kids[mid + 1].range.start === probe && oldEnd === probe) {
-        // Pure insertion right on the boundary between two siblings: prefer a plain text leaf if present.
-        if (c.kind === 'text') { idx = mid; break }
-        lo = mid + 1
-      } else {
-        idx = mid
-        break
+  while (node.childCount > 0) {
+    const innerStart = nodeStart + node.green.leadingWidth
+    const innerEnd = nodeStart + node.green.width - node.green.trailingWidth
+    if (probe < innerStart || probe > innerEnd) return null
+    const rel = probe - innerStart
+    const hit = node.green.findChildAtRelOffset(rel)
+    let idx = hit.index
+    let cStart = innerStart + hit.offset
+    let gChild = node.green.childAt(idx)
+    if (!gChild) return null
+    let cEnd = cStart + gChild.width
+
+    // Pure insertion right on the boundary between two siblings: prefer a plain text leaf if present.
+    if (probe === cEnd && oldEnd === probe && idx + 1 < node.childCount) {
+      if (gChild.kind !== 'text') {
+        const nextG = node.green.childAt(idx + 1)
+        if (nextG) {
+          idx++
+          cStart = cEnd
+          gChild = nextG
+          cEnd = cStart + gChild.width
+        }
       }
+    } else if (probe > cEnd || (probe === cEnd && oldEnd > cEnd)) {
+      return null
     }
-    if (idx === -1) return null
-    const child = kids[idx]
-    if (start < child.range.start || oldEnd > child.range.end) return null
-    if (UNSAFE_PROSE_ANCESTORS.has(child.kind)) return null
-    if (isSingleNewlineInsert && UNSAFE_NEWLINE_ANCESTORS.has(child.kind)) return null
+
+    if (start < cStart || oldEnd > cEnd) return null
+    if (UNSAFE_PROSE_ANCESTORS.has(gChild.kind)) return null
+    if (isSingleNewlineInsert && UNSAFE_NEWLINE_ANCESTORS.has(gChild.kind)) return null
+    const child = node.childAt(idx)
+    if (!child) return null
     spine.push({ node: node.green, index: idx })
     node = child
+    nodeStart = cStart
   }
 
   if (spine.length === 0) return null
   if (node.kind !== 'text') return null
   if (node.green.leadingWidth !== 0 || node.green.trailingWidth !== 0) return null
   if (node.text.length !== node.green.width) return null
-  if (start < node.range.start || oldEnd > node.range.end) return null
+  if (start < nodeStart || oldEnd > nodeStart + node.green.width) return null
   if (RISKY_LEAF_RE.test(node.text)) return null
 
-  // Guard adjacent siblings: if the previous or next text sibling holds an
-  // unclosed `[` / `]` (e.g. `[` followed by `size=150...`), editing next to
-  // it could form or break a BBCode tag.
+  // Guard adjacent siblings in O(log_64 C) via `childAt` — never flatten parent children.
   const parentStep = spine[spine.length - 1]
-  const parentKids = parentStep.node.children
+  const parentGreen = parentStep.node
   const leafIdx = parentStep.index
-  if (leafIdx > 0 && parentKids[leafIdx - 1].kind === 'text' && RISKY_LEAF_RE.test(parentKids[leafIdx - 1].text)) {
-    return null
+  if (leafIdx > 0) {
+    const prevG = parentGreen.childAt(leafIdx - 1)
+    if (prevG && prevG.kind === 'text' && RISKY_LEAF_RE.test(prevG.text)) return null
   }
-  if (leafIdx + 1 < parentKids.length && parentKids[leafIdx + 1].kind === 'text' && RISKY_LEAF_RE.test(parentKids[leafIdx + 1].text)) {
-    return null
+  if (leafIdx + 1 < parentGreen.childCount) {
+    const nextG = parentGreen.childAt(leafIdx + 1)
+    if (nextG && nextG.kind === 'text' && RISKY_LEAF_RE.test(nextG.text)) return null
   }
 
-  const relStart = start - node.range.start
-  const relEnd = oldEnd - node.range.start
+  const relStart = start - nodeStart
+  const relEnd = oldEnd - nodeStart
 
   let green: GreenNode
   if (isSingleNewlineInsert) {
     // Must split strictly inside the text leaf (both halves non-empty) so the
     // new `spacing` cannot touch any adjacent `spacing`/`empty_line` sibling.
     if (relStart === 0 || relEnd === node.text.length) return null
-    if (UNSAFE_NEWLINE_ANCESTORS.has(parentStep.node.kind)) return null
+    if (UNSAFE_NEWLINE_ANCESTORS.has(parentGreen.kind)) return null
     const beforeText = node.text.slice(0, relStart)
     const afterText = node.text.slice(relEnd)
     const beforeNode = greenNode('text', beforeText, [], 0, 0, beforeText.length)
     const nlNode = greenNode('spacing', '', [], 0, 0, inserted.length)
     const afterNode = greenNode('text', afterText, [], 0, 0, afterText.length)
-    const newParentKids = new Array<GreenNode>(parentKids.length + 2)
-    for (let i = 0; i < leafIdx; i++) newParentKids[i] = parentKids[i]
-    newParentKids[leafIdx] = beforeNode
-    newParentKids[leafIdx + 1] = nlNode
-    newParentKids[leafIdx + 2] = afterNode
-    for (let i = leafIdx + 1; i < parentKids.length; i++) newParentKids[i + 2] = parentKids[i]
-    const newParent = greenNode(
-      parentStep.node.kind,
-      parentStep.node.text,
-      newParentKids,
-      parentStep.node.leadingWidth,
-      parentStep.node.trailingWidth,
-    )
+    const newParent = withChildrenSpliced(parentGreen, leafIdx, leafIdx + 1, [beforeNode, nlNode, afterNode])
     green = spine.length === 1 ? newParent : spliceGreen(spine.slice(0, -1), newParent)
   } else {
     const newText = node.text.slice(0, relStart) + inserted + node.text.slice(relEnd)
@@ -238,14 +245,42 @@ function trySpliceProseGreen(
     green = spliceGreen(spine, replacement)
   }
 
-  // Block-level change span (matching `churnedSpan`) in O(1) from the single
-  // touched top-level child so `BlockPatcher` always takes the windowed path.
+  // Block-level change span + exact BlockSplice in O(log_64 B) without flattening `oldRoot.children`.
   const topIdx = spine[0].index
-  const oldTop = oldRoot.children[topIdx]
-  const topStart = oldTop.range.start
-  const topOldEnd = oldTop.range.end
+  const oldTopGreen = oldRoot.green.childAt(topIdx)!
+  const topStart = oldRoot.range.start + oldRoot.green.leadingWidth + oldRoot.green.childStartOffset(topIdx)
+  const topOldEnd = topStart + oldTopGreen.width
   const delta = newLen - oldLen
-  return { green, change: { start: topStart, end: topOldEnd + delta, endOld: topOldEnd } }
+
+  const blockSplice: BlockSplice = {
+    from: topIdx,
+    oldTo: topIdx + 1,
+    newTo: topIdx + 1,
+    ...(spine.length >= 2
+      ? spine.length === 2 && !isSingleNewlineInsert && oldTopGreen.kind === 'paragraph' && oldTopGreen.childCount === 1
+        ? { paragraphText: { start: relStart, end: relEnd, text: inserted } }
+        : {
+            children:
+              spine.length === 2
+                ? { from: leafIdx, oldTo: leafIdx + 1, newTo: leafIdx + (isSingleNewlineInsert ? 3 : 1) }
+                : { from: spine[1].index, oldTo: spine[1].index + 1, newTo: spine[1].index + 1 },
+          }
+      : {}),
+  }
+  recordExactGreenSplice(green, oldRoot.green, blockSplice)
+
+  return { green, change: { start: topStart, end: topOldEnd + delta, endOld: topOldEnd }, blockSplice }
+}
+
+function trySpliceProseGreen(
+  oldRoot: RedNode,
+  oldSource: string,
+  newSource: string,
+): FastProseSplice | null {
+  const [start, oldEnd, newEnd] = findChangedSpan(oldSource, newSource)
+  const removed = oldSource.slice(start, oldEnd)
+  const inserted = newSource.slice(start, newEnd)
+  return trySpliceProseGreenCore(oldRoot, start, oldEnd, removed, inserted, oldSource.length, newSource.length)
 }
 
 export interface OsuPreviewTreeOptions {
@@ -580,6 +615,7 @@ function tryIncrementalGreenFromPaired(
   autoClosedByEnd: Map<number, readonly string[]>
   autoClosedEvents: number[]
   usedSubBlock: boolean
+  blockSplice?: BlockSplice
 } | null {
   const oldLen = oldPaired.length
   const newLen = newPaired.length
@@ -926,26 +962,29 @@ function tryIncrementalGreenFromPaired(
     }
   }
 
-  // 6. Stitch untouched prefix/suffix GreenNode references around the reparsed middle.
-  const outChildren = new Array<GreenNode>(keepHead + midChildren.length + keepTail)
-  for (let i = 0; i < keepHead; i++) outChildren[i] = oldKids[i].green
-  for (let i = 0; i < midChildren.length; i++) outChildren[keepHead + i] = midChildren[i]
-  const tailOutBase = keepHead + midChildren.length
-  const tailOldBase = kidCount - keepTail
-  for (let i = 0; i < keepTail; i++) outChildren[tailOutBase + i] = oldKids[tailOldBase + i].green
+  // 6. Stitch untouched prefix/suffix GreenNode references around the reparsed middle
+  //    in O(log_64 B + Δ) when backed by a GreenSumTree.
+  const splice: BlockSplice = {
+    from: keepHead,
+    oldTo: kidCount - keepTail,
+    newTo: keepHead + midChildren.length,
+  }
+  const green = withChildrenSpliced(oldRoot.green, splice.from, splice.oldTo, midChildren)
+  recordExactGreenSplice(green, oldRoot.green, splice)
 
   return {
-    green: greenNode('document', '', outChildren),
+    green,
     autoClosedByEnd: nextAutoClosedByEnd,
     autoClosedEvents: nextEvents,
     usedSubBlock: false,
+    blockSplice: splice,
   }
 }
 
 export class OsuPreviewTree {
   private readonly parser: OsuGreenParser
   private readonly _dialect: BBCodeDialect | undefined
-  private _source: string | null = null
+  private _sourceReader: SourceReader | null = null
   private _root: RedNode | null = null
   /** Cached raw (pre-pairing) tokens and the exact source they came from. */
   private _rawTokens: BBCodeToken[] | null = null
@@ -961,7 +1000,7 @@ export class OsuPreviewTree {
   /** Staged fast-path splice from `canFastUpdate(source)` so `update(source)` reuses it with zero duplicate work. */
   private _stagedFast: {
     source: string
-    fast: { green: GreenNode; change: TextChangeRange }
+    fast: FastProseSplice
     parseMs: number
   } | null = null
   /** What the last `update` that did work cost; for benches and diagnostics. */
@@ -977,7 +1016,112 @@ export class OsuPreviewTree {
   }
 
   get source(): string | null {
-    return this._source
+    return this._sourceReader === null ? null : this._sourceReader.toString()
+  }
+
+  /** PieceTree / string reader without forcing full materialization on the delta path. */
+  get sourceReader(): SourceReader | null {
+    return this._sourceReader
+  }
+
+  /**
+   * Apply an exact UTF-16 `TextChange` delta without scanning or copying the full document.
+   *
+   * On prose and inline-Enter edits, runs strictly in O(depth * log_64 B + log P):
+   * updates the internal PieceTree (`EditedText`), splices the Green/Red SumTree
+   * directly without flattening `.children`, and records an exact `BlockSplice`
+   * so `BlockPatcher` patches the DOM in O(log B + Δ). Falls back cleanly to the
+   * incremental/full osu pairing pipeline for structural edits.
+   */
+  applyChange(change: TextChange, resultingSource?: SourceReader): RedNode {
+    if (
+      resultingSource !== undefined &&
+      this._root !== null &&
+      this._sourceReader !== null &&
+      this._sourceReader === resultingSource
+    ) {
+      return this._root
+    }
+
+    const old = this._root
+    const oldReader = this._sourceReader
+    if (old === null || oldReader === null) {
+      const next = resultingSource !== undefined ? resultingSource.toString() : change.text
+      return this.update(next)
+    }
+
+    const oldLen = oldReader.length
+    const start = change.start
+    const oldEnd = change.end
+    if (start < 0 || oldEnd < start || oldEnd > oldLen) {
+      if (resultingSource !== undefined) return this.update(resultingSource.toString())
+      throw new RangeError(`OsuPreviewTree.applyChange out of bounds: [${start}, ${oldEnd}) for length ${oldLen}`)
+    }
+
+    const t0 = performance.now()
+    const staged =
+      typeof resultingSource === 'string' && this._stagedFast && this._stagedFast.source === resultingSource
+        ? this._stagedFast
+        : null
+    this._stagedFast = null
+
+    const nextReader: SourceReader =
+      resultingSource !== undefined
+        ? resultingSource
+        : oldLen >= 4096
+          ? EditedText.replace(oldReader, start, oldEnd, change.text)
+          : oldReader.slice(0, start) + change.text + oldReader.slice(oldEnd)
+
+    const fast = staged
+      ? staged.fast
+      : trySpliceProseGreenCore(old, start, oldEnd, oldReader.slice(start, oldEnd), change.text, oldLen, nextReader.length)
+    if (fast !== null) {
+      const parseMs = staged ? staged.parseMs : performance.now() - t0
+      const t1 = performance.now()
+      const reuse = { adopted: 0 }
+      try {
+        const root = greenToRedNodeReusing(fast.green, old, 0, reuse, false)
+        ;(root as RedNode & { __changeRange?: TextChangeRange | null }).__changeRange = fast.change
+        if (reuse.adopted > 0) recordBlockSplice(root, old.green, fast.blockSplice)
+        const t2 = performance.now()
+        this._root = root
+        this._sourceReader = nextReader
+        this.lastStats = { parseMs, buildMs: t2 - t1, adopted: reuse.adopted, change: fast.change }
+        return root
+      } catch {
+        this.dispose()
+      }
+    }
+
+    return this.update(nextReader.toString())
+  }
+
+  /**
+   * Cheaply tests whether applying exact `change` can take the O(depth * log N)
+   * prose fast-path without scanning or flattening the full document, staging
+   * the spliced green tree so an immediate `applyChange`/`update` consumes it.
+   */
+  canFastApplyChange(change: TextChange, resultingSource?: string): boolean {
+    if (this._root === null || this._sourceReader === null) return false
+    if (resultingSource !== undefined && this._sourceReader === resultingSource) return true
+    if (resultingSource !== undefined && this._stagedFast && this._stagedFast.source === resultingSource) return true
+    const oldLen = this._sourceReader.length
+    const start = change.start
+    const oldEnd = change.end
+    if (start < 0 || oldEnd < start || oldEnd > oldLen) return false
+    const newLen = oldLen - (oldEnd - start) + change.text.length
+    if (resultingSource !== undefined && resultingSource.length !== newLen) return false
+    const removed = this._sourceReader.slice(start, oldEnd)
+    const t0 = performance.now()
+    const fast = trySpliceProseGreenCore(this._root, start, oldEnd, removed, change.text, oldLen, newLen)
+    if (fast === null) {
+      this._stagedFast = null
+      return false
+    }
+    if (resultingSource !== undefined) {
+      this._stagedFast = { source: resultingSource, fast, parseMs: performance.now() - t0 }
+    }
+    return true
   }
 
   /**
@@ -987,11 +1131,12 @@ export class OsuPreviewTree {
    * post-structural-edit debounce on the very first prose keystroke.
    */
   canFastUpdate(source: string): boolean {
-    if (this._root === null || this._source === null) return false
-    if (source === this._source) return true
+    if (this._root === null || this._sourceReader === null) return false
+    const oldSource = this._sourceReader.toString()
+    if (source === oldSource) return true
     if (this._stagedFast && this._stagedFast.source === source) return true
     const t0 = performance.now()
-    const fast = trySpliceProseGreen(this._root, this._source, source)
+    const fast = trySpliceProseGreen(this._root, oldSource, source)
     if (fast === null) {
       this._stagedFast = null
       return false
@@ -1005,10 +1150,15 @@ export class OsuPreviewTree {
    * caller may ask twice (React's double render) without consuming anything.
    */
   update(source: string): RedNode {
-    if (this._root !== null && source === this._source) return this._root
+    if (
+      this._root !== null &&
+      this._sourceReader !== null &&
+      (this._sourceReader === source || (this._sourceReader.length === source.length && this._sourceReader.toString() === source))
+    ) {
+      return this._root
+    }
 
     const old = this._root
-    const oldSource = this._source
     const staged = this._stagedFast && this._stagedFast.source === source ? this._stagedFast : null
     this._stagedFast = null
 
@@ -1016,8 +1166,8 @@ export class OsuPreviewTree {
 
     // Fast path: pure prose edit strictly inside a safe text leaf.
     // O(depth * log N) instead of a full document lex + osuPairing + parse.
-    if (old !== null && oldSource !== null) {
-      const fast = staged ? staged.fast : trySpliceProseGreen(old, oldSource, source)
+    if (old !== null && (staged !== null || this._sourceReader !== null)) {
+      const fast = staged ? staged.fast : trySpliceProseGreen(old, this._sourceReader!.toString(), source)
       if (fast !== null) {
         const parseMs = staged ? staged.parseMs : performance.now() - t0
         const t1 = performance.now()
@@ -1025,9 +1175,10 @@ export class OsuPreviewTree {
         try {
           const root = greenToRedNodeReusing(fast.green, old, 0, reuse, false)
           ;(root as RedNode & { __changeRange?: TextChangeRange | null }).__changeRange = fast.change
+          if (reuse.adopted > 0) recordBlockSplice(root, old.green, fast.blockSplice)
           const t2 = performance.now()
           this._root = root
-          this._source = source
+          this._sourceReader = source.length >= 4096 ? EditedText.from(source) : source
           this.lastStats = { parseMs, buildMs: t2 - t1, adopted: reuse.adopted, change: fast.change }
           return root
         } catch {
@@ -1037,6 +1188,8 @@ export class OsuPreviewTree {
         }
       }
     }
+
+    const oldSource = this._sourceReader === null ? null : this._sourceReader.toString()
 
     // Structural path:
     // 1. Lex incrementally via line-window token splicing when safe, else full scan.
@@ -1189,7 +1342,18 @@ export class OsuPreviewTree {
         // BOTH untouched top-level blocks AND untouched inner lines in O(siblings).
         root = greenToRedNodeReusing(green, prev, 0, reuse, !usedRefReuse, usedRefReuse && !usedSubBlock)
         // With nothing adopted every block is new: no window to point at.
-        if (reuse.adopted > 0) change = churnedSpan(prev, root)
+        if (reuse.adopted > 0) {
+          if (inc?.blockSplice) {
+            recordBlockSplice(root, prev.green, inc.blockSplice)
+            const bs = inc.blockSplice
+            const sStart = prev.green.leadingWidth + prev.green.childStartOffset(bs.from)
+            const sEndOld = prev.green.leadingWidth + prev.green.childStartOffset(bs.oldTo)
+            const sEndNew = root.green.leadingWidth + root.green.childStartOffset(bs.newTo)
+            change = { start: sStart, end: sEndNew, endOld: sEndOld }
+          } else {
+            change = churnedSpan(prev, root)
+          }
+        }
       } else {
         root = greenToRedNode(green)
       }
@@ -1205,7 +1369,7 @@ export class OsuPreviewTree {
     const t2 = performance.now()
 
     this._root = root
-    this._source = source
+    this._sourceReader = source.length >= 4096 ? EditedText.from(source) : source
     this._rawTokens = rawTokens
     this._rawTokensSource = source
     this._hasCodeToken = hasCode
@@ -1222,7 +1386,7 @@ export class OsuPreviewTree {
   /** Drop the tree (toggle off, dialect change, document closed). */
   dispose(): void {
     this._root = null
-    this._source = null
+    this._sourceReader = null
     this._rawTokens = null
     this._rawTokensSource = null
     this._hasCodeToken = false

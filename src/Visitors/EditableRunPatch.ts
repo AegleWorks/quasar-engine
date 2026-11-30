@@ -1,7 +1,7 @@
 import { commonPrefixSuffix } from '../Utils/textDiff'
 import { morphTemplateElement } from './DOMMorpher'
 import { TEXT_LEAF_ATTR } from './domMarkers'
-import { findPreviewTextLeaf, rekeyPreviewTextLeaf } from './PreviewTextLeaves'
+import { findPreviewTextLeaf, findPreviewTextLeafIn, rekeyPreviewTextLeaf } from './PreviewTextLeaves'
 
 const OPENING = /^<(span|div|details|blockquote)(?: [a-z][a-z0-9-]*(?:="[^"]*")?)*>/
 const NODE_ID = / data-node-id="(n\d+)"/
@@ -55,7 +55,7 @@ function matchesOpening(element: Element, opening: RegExpExecArray): boolean {
 
 function unitElement(container: HTMLElement, run: Element, unit: Unit): Element | null {
   if (unit.leaf) {
-    const leaf = findPreviewTextLeaf(container, unit.leaf)
+    const leaf = findPreviewTextLeafIn(container, run, unit.leaf)
     const element = unit.id ? leaf?.parentElement : leaf
     return element && run.contains(element) && (!unit.id || element.getAttribute('data-node-id') === unit.id)
       ? element : null

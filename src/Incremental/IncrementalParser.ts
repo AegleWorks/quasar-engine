@@ -54,14 +54,20 @@
 
 import { RedNode } from '../Syntax/RedNode'
 import { GreenNode } from '../Syntax/GreenNode'
-import { spliceGreen, withChildrenSpliced, type SpineStep } from '../Syntax/greenEdit'
+import { greenSumFragment } from '../Syntax/ChildSumTree'
+import { hasLiteralFlow, isParsedRoot, isPlainDocument, rememberPlainDocument } from '../Syntax/PlainBlocks'
+import { spliceGreen, withChildrenSpliced, withFragmentSpliced, type SpineStep } from '../Syntax/greenEdit'
 import { ParseCheckpoints } from './ParseCheckpoints'
 import { tagToNodeKind } from '../BBCode/BBCodeToGreenNode'
 import { MAX_NESTING_DEPTH, type ParseOptions, type RootParseCheckpoint } from '../BBCode/Parser'
 import { BracketDepthIndex } from './BracketIndex'
+import { bracketParagraphWindow, isBracketParagraph, spliceBracketParagraph } from './BracketParagraph'
 import { PendingOffsets } from './PendingOffsets'
 import type { TextChange } from './ChangeTracker'
-import type { BlockSplice } from './BlockSplice'
+import { copyFrame, isDeferredFrameSpine } from '../BBCode/FrameCheckpoints'
+import { recordExactGreenSplice, type BlockSplice } from './BlockSplice'
+import { restartFrameEdit } from './restartFrameEdit'
+import { frameIndex, type FrameResume } from '../BBCode/FrameCheckpoints'
 import type { SourceReader } from '../Source/EditedText'
 
 /**
@@ -95,6 +101,9 @@ export interface ReparseParseOptions {
    * (`MAX_NESTING_DEPTH`) counts from the document, not from the window.
    */
   depth?: number
+  frameResume?: FrameResume
+  /** Read a single opener whose existing token was parser-state neutral. */
+  neutralTag?: boolean
   /** Resume from a root hard break with the old parser's pending names. */
   checkpoint?: {
     initialAutoClosed: readonly string[] | null
@@ -178,6 +187,306 @@ export interface ReparseResult {
    */
   window: SourceSpan | null
   blockSplice?: BlockSplice
+}
+
+const LITERAL_BOUNDARY = /[\[\]\r\n]/
+const LINE_CHECKPOINT_CONTAINERS = new Set(['center', 'left', 'right', 'quote'])
+
+/** Exact structural equality between two pure `GreenNode` subtrees (iterative — safe at 20k depth). */
+function greenStructurallyEqual(a: GreenNode, b: GreenNode): boolean {
+  if (a === b) return true
+  if (
+    a.kind !== b.kind ||
+    a.width !== b.width ||
+    a.leadingWidth !== b.leadingWidth ||
+    a.trailingWidth !== b.trailingWidth ||
+    a.text !== b.text ||
+    a.childCount !== b.childCount
+  ) {
+    return false
+  }
+  const stackA: GreenNode[] = [a]
+  const stackB: GreenNode[] = [b]
+  while (stackA.length > 0) {
+    const na = stackA.pop()!
+    const nb = stackB.pop()!
+    if (na === nb) continue
+    if (
+      na.kind !== nb.kind ||
+      na.width !== nb.width ||
+      na.leadingWidth !== nb.leadingWidth ||
+      na.trailingWidth !== nb.trailingWidth ||
+      na.text !== nb.text ||
+      na.childCount !== nb.childCount
+    ) {
+      return false
+    }
+    const n = na.childCount
+    for (let i = 0; i < n; i++) {
+      const ca = na.childAt(i)!
+      const cb = nb.childAt(i)!
+      if (ca !== cb) {
+        stackA.push(ca)
+        stackB.push(cb)
+      }
+    }
+  }
+  return true
+}
+
+/** Resume at line seams where the only enclosing frame is the unchanged wrapper. */
+function spliceLiteralLines(
+  root: GreenNode, change: TextChange, source: SourceReader, delta: number,
+  parse: (text: string, options?: ReparseParseOptions) => GreenNode,
+) {
+  if (change.text.includes('[') || change.text.includes(']')) return null
+  const { index, offset } = root.findChildAtRelOffset(change.start)
+  const block = root.childAt(index)
+  if (!block?.sumTree || block.trailingWidth === 0 || !LINE_CHECKPOINT_CONTAINERS.has(block.kind)) return null
+  const start = offset + block.leadingWidth
+  const end = offset + block.width - block.trailingWidth
+  if (change.start < start || change.end > end || !hasLiteralFlow(block)) return null
+
+  // Keep an unchanged piece of the left line before the edit, and stop at
+  // the next untouched text token. This includes entire newline runs, so a
+  // spacing token never changes the meaning of a cached empty-line token.
+  let { index: from, offset: left } = block.findChildAtRelOffset(change.start - start)
+  const min = Math.max(0, from - 32)
+  while (from > 0 && (left >= change.start - start || block.childAt(from)?.kind !== 'text')) {
+    if (from <= min) return null
+    left -= block.childAt(--from)!.width
+  }
+  const rightHit = block.findChildAtRelOffset(change.end - start)
+  let to = Math.min(block.childCount, rightHit.index + 1)
+  let right = block.childStartOffset(to)
+  const max = Math.min(block.childCount, to + 32)
+  while (to < block.childCount && (right <= change.end - start || block.childAt(to)?.kind !== 'text')) {
+    if (to >= max) return null
+    right += block.childAt(to++)!.width
+  }
+
+  const windowStart = start + left
+  const windowEnd = start + right + delta
+  if (windowEnd < windowStart) return null
+  const beforeParse = performance.now()
+  const region = parse(source.slice(windowStart, windowEnd), { normalizeParagraphs: false, depth: 1 })
+  const parseMs = performance.now() - beforeParse
+  if (region.kind !== 'document' || region.width !== windowEnd - windowStart || !hasLiteralFlow(region)) return null
+  const next = withFragmentSpliced(block, from, to, region)
+  return {
+    green: withChildrenSpliced(root, index, index + 1, [next]),
+    blockSplice: { from: index, oldTo: index + 1, newTo: index + 1,
+      children: { from, oldTo: to, newTo: from + region.childCount } },
+    window: { start: windowStart, end: windowEnd },
+    parseMs,
+  }
+}
+
+/**
+ * O(depth * log_64 C) fast path for non-bracket, non-newline edits strictly inside
+ * an existing plain `text` leaf at any safe nesting depth (`[b]`, `[i]`, `[color]`,
+ * `[size]`, `[box]`, `[quote]`, `[centre]`, `[notice]`, `[url]`, etc.).
+ *
+ * Skips the lexer, parser, and cold `BracketDepthIndex` build completely while
+ * preserving exact GreenNode/RedNode identity and frame checkpoints along the spine.
+ */
+function spliceNestedLiteralLeaf(
+  root: GreenNode,
+  change: TextChange,
+  removedText: string,
+  delta: number,
+): { green: GreenNode; blockSplice: BlockSplice; window: SourceSpan; parseMs: number } | null {
+  if (change.text.length > 256 || removedText.length > 256) return null
+  if (LITERAL_BOUNDARY.test(change.text) || LITERAL_BOUNDARY.test(removedText)) return null
+  if (root.childCount === 0 || isDeferredFrameSpine(root)) return null
+
+  const spine: SpineStep[] = []
+  const path: number[] = []
+  let node = root
+  let nodeStart = 0
+
+  while (node.childCount > 0) {
+    if (spine.length >= 64 || isDeferredFrameSpine(node)) return null
+    if (node.kind === 'code') return null
+    const innerStart = nodeStart + node.leadingWidth
+    const innerEnd = nodeStart + node.width - node.trailingWidth
+    if (change.start < innerStart || change.end > innerEnd) return null
+
+    const rel = change.start - innerStart
+    const hit = node.findChildAtRelOffset(rel)
+    let idx = hit.index
+    let childStart = innerStart + hit.offset
+    let child = node.childAt(idx)
+    if (!child) return null
+    let childEnd = childStart + child.width
+
+    // Insertion right on a boundary between two siblings: prefer an adjacent text leaf.
+    if (change.start === childEnd && change.end === change.start && idx + 1 < node.childCount) {
+      if (child.kind !== 'text') {
+        const nextChild = node.childAt(idx + 1)
+        if (nextChild && nextChild.kind === 'text') {
+          idx++
+          childStart = childEnd
+          child = nextChild
+          childEnd = childStart + child.width
+        }
+      }
+    }
+    if (change.start < childStart || change.end > childEnd) return null
+
+    spine.push({ node, index: idx })
+    path.push(idx)
+    node = child
+    nodeStart = childStart
+  }
+
+  if (spine.length < 2) return null
+  if (node.kind !== 'text' || node.leadingWidth !== 0 || node.trailingWidth !== 0) return null
+  if (node.text.length !== node.width) return null
+  if (node.text.includes('[') || node.text.includes(']')) return null
+
+  const relStart = change.start - nodeStart
+  const relEnd = change.end - nodeStart
+  if (relStart < 0 || relEnd < relStart || relEnd > node.text.length) return null
+
+  // Guard adjacent siblings when inserting/deleting right at either edge of the leaf
+  // so an adjacent dangling `[` / `]` or discarded tag can never fuse into a real tag.
+  const parentStep = spine[spine.length - 1]
+  if (relStart === 0 && parentStep.index > 0) {
+    const prev = parentStep.node.childAt(parentStep.index - 1)
+    if (prev && (prev.kind === 'discarded_tag' || (prev.kind === 'text' && (prev.text.includes('[') || prev.text.includes(']'))))) {
+      return null
+    }
+  }
+  if (relEnd === node.text.length && parentStep.index + 1 < parentStep.node.childCount) {
+    const next = parentStep.node.childAt(parentStep.index + 1)
+    if (next && (next.kind === 'discarded_tag' || (next.kind === 'text' && (next.text.includes('[') || next.text.includes(']'))))) {
+      return null
+    }
+  }
+
+  const newText = node.text.slice(0, relStart) + change.text + node.text.slice(relEnd)
+  if (newText.length === 0) return null
+
+  const replacement = new GreenNode('text', newText, undefined, 0, 0, newText.length)
+  const green = spliceGreen(spine, replacement, (old, next, index) => {
+    recordExactGreenSplice(next, old, { from: index, oldTo: index + 1, newTo: index + 1 })
+    copyFrame(old, next, old.childStartOffset(index), old.childStartOffset(index + 1), delta)
+  })
+  if (isPlainDocument(root)) rememberPlainDocument(green)
+
+  const top = path[0]
+  const blockSplice: BlockSplice = {
+    from: top,
+    oldTo: top + 1,
+    newTo: top + 1,
+    children: { from: path[1], oldTo: path[1] + 1, newTo: path[1] + 1 },
+    nestedLeaf: { path, edit: { start: relStart, end: relEnd, text: change.text } },
+  }
+  return {
+    green,
+    blockSplice,
+    window: { start: nodeStart, end: nodeStart + newText.length },
+    parseMs: 0,
+  }
+}
+
+/** A literal edit within the paragraph, including an append at its closing seam. */
+function spliceLiteralParagraph(root: GreenNode, change: TextChange, removed: string) {
+  if (!Number.isInteger(change.start) || !Number.isInteger(change.end) || change.end < change.start ||
+    Math.max(change.text.length, removed.length) >= 1024 || LITERAL_BOUNDARY.test(change.text) ||
+    LITERAL_BOUNDARY.test(removed)) return null
+  const { index, offset } = root.findChildAtRelOffset(change.start - root.leadingWidth)
+  const block = root.childAt(index)
+  if (block?.kind !== 'paragraph' || block.childCount !== 1) return null
+  const leaf = block.childAt(0)!
+  const blockStart = offset + root.leadingWidth
+  const start = change.start - blockStart
+  const end = change.end - blockStart
+  if (leaf.kind !== 'text' || leaf.width !== leaf.text.length || start <= 0 || end > leaf.width ||
+    !isPlainDocument(root)) return null
+  const append = start === end && end === leaf.width && change.text.length > 0
+  if (!append && (end === leaf.width || !/\S/.test(leaf.text[start - 1] + leaf.text[end]))) return null
+  const text = leaf.text.slice(0, start) + change.text + leaf.text.slice(end)
+  const paragraph = withChildrenSpliced(block, 0, 1, [new GreenNode('text', text, undefined, 0, 0, text.length)])
+  const green = withChildrenSpliced(root, index, index + 1, [paragraph])
+  rememberPlainDocument(green)
+  return {
+    green,
+    blockSplice: { from: index, oldTo: index + 1, newTo: index + 1, paragraphText: { start, end, text: change.text } },
+    window: { start: blockStart, end: blockStart + text.length },
+    parseMs: 0,
+  }
+}
+
+/** Split a newline-only document at a token seam without reparsing the long run. */
+function splitLiteralNewlineRun(root: GreenNode, change: TextChange) {
+  const body = root.sumTree
+  if (!body || body.lineBreaks !== body.count || change.start !== change.end || !change.text ||
+    change.text.length >= 1024 || LITERAL_BOUNDARY.test(change.text)) return null
+  const { index, offset } = root.findChildAtRelOffset(change.start)
+  const node = root.childAt(index)
+  const from = offset === change.start ? index : offset + (node?.width ?? 0) === change.start ? index + 1 : -1
+  if (from < 0) return null
+  const next = root.childAt(from)
+  const paragraph = new GreenNode('paragraph', '', [new GreenNode('text', change.text, [], 0, 0, change.text.length)])
+  const spacing = next?.kind === 'empty_line' ? new GreenNode('spacing', '', [], 0, 0, next.width) : undefined
+  const oldTo = from + Number(!!spacing)
+  const replacement = spacing ? [paragraph, spacing] : [paragraph]
+  const green = withChildrenSpliced(root, from, oldTo, replacement)
+  rememberPlainDocument(green)
+  return {
+    green, parseMs: 0,
+    blockSplice: { from, oldTo, newTo: from + replacement.length },
+    window: { start: change.start, end: change.start + change.text.length + (spacing?.width ?? 0) },
+  }
+}
+
+interface LiteralFragment {
+  readonly text: string
+  readonly green: GreenNode
+  readonly points: readonly RootParseCheckpoint[]
+}
+
+/** Splice complete literal paragraphs at hard breaks. Only inserted bytes need parsing. */
+function spliceLiteralBlocks(
+  root: GreenNode, change: TextChange, delta: number,
+  parse: (text: string, options?: ReparseParseOptions) => GreenNode,
+  cached?: LiteralFragment,
+) {
+  if (Math.max(change.text.length, change.end - change.start) < 1024) return null
+  const reused = change.text.length > 0 && change.text === cached?.text ? cached : undefined
+  if (!reused && (change.text.includes('[') || /^[\r\n]/.test(change.text))) return null
+  const boundary = (at: number) => {
+    if (at === 0) return 0
+    const { index, offset } = root.findChildAtRelOffset(at)
+    const previous = root.childAt(index)
+    return previous?.kind === 'empty_line' && offset + previous.width === at ? index + 1 : -1
+  }
+  const from = boundary(change.start)
+  const oldTo = change.end === root.width ? root.childCount : boundary(change.end)
+  if (from < 0 || oldTo < from || (oldTo < root.childCount && root.childAt(oldTo)?.kind !== 'paragraph') ||
+    !isPlainDocument(root)) return null
+
+  let fragment = reused
+  const beforeParse = performance.now()
+  if (change.text.length && !fragment) {
+    const points: RootParseCheckpoint[] = []
+    const region = parse(change.text, { normalizeParagraphs: true, checkpoint: {
+      initialAutoClosed: null, output: { stackDepthAtEnd: 0, endAutoClosed: null, rootCheckpoints: points },
+    } })
+    if (region.kind !== 'document' || region.width !== change.text.length ||
+      region.childAt(region.childCount - 1)?.kind !== 'empty_line') return null
+    fragment = { text: change.text, green: region, points }
+  }
+  const parseMs = performance.now() - beforeParse
+  const green = fragment ? withFragmentSpliced(root, from, oldTo, fragment.green) : withChildrenSpliced(root, from, oldTo, [])
+  rememberPlainDocument(green)
+  return {
+    green, parseMs, fragment,
+    blockSplice: { from, oldTo, newTo: from + (fragment?.green.childCount ?? 0) },
+    window: { start: Math.max(0, change.start - 2), end: Math.min(root.width + delta, change.start + change.text.length + 2) },
+  }
 }
 
 export type FallbackReason =
@@ -998,9 +1307,41 @@ export class IncrementalParser {
   private pendingRoot: GreenNode | null = null
   private pendingSpans = new PendingSpans([])
   private readonly checkpoints = new WeakMap<GreenNode, ParseCheckpoints>()
+  private readonly frameVersions = new WeakMap<GreenNode, number>()
+  private readonly deferredCheckpoints = new WeakMap<GreenNode, { read: () => RootParseCheckpoint[]; registryVersion: number }>()
+  private lastLiteralFragment?: { fragment: LiteralFragment; registryVersion?: number }
+
+  private rememberRemovedLiteral(
+    root: GreenNode, edit: BlockSplice, change: TextChange, removed: string,
+    checkpoints: ParseCheckpoints | undefined, registryVersion: number | undefined,
+  ): void {
+    if (removed.length < 8192 || !root.sumTree || root.childAt(edit.oldTo - 1)?.kind !== 'empty_line' ||
+      this.lastLiteralFragment?.fragment.text === removed) return
+    const tree = greenSumFragment(root.sumTree, edit.from, edit.oldTo)
+    if (!tree || tree.width !== removed.length) return
+    const points: RootParseCheckpoint[] = []
+    if (checkpoints) {
+      const end = checkpoints.after(change.end)
+      for (let i = checkpoints.after(change.start); i < end; i++) {
+        const point = checkpoints.at(i)!
+        points.push({ ...point, offset: point.offset - change.start })
+      }
+    }
+    this.lastLiteralFragment = { registryVersion, fragment: {
+      text: removed, green: GreenNode.fromSumTree('document', '', tree, 0, 0), points,
+    } }
+  }
 
   rememberCheckpoints(root: GreenNode, points: readonly RootParseCheckpoint[], registryVersion: number): void {
     if (points.length > 0) this.checkpoints.set(root, ParseCheckpoints.from(points, registryVersion))
+  }
+
+  rememberDeferredCheckpoints(root: GreenNode, read: () => RootParseCheckpoint[], registryVersion: number): void {
+    this.deferredCheckpoints.set(root, { read, registryVersion })
+  }
+
+  rememberFrameVersion(root: GreenNode, registryVersion: number): void {
+    if (frameIndex(root)) this.frameVersions.set(root, registryVersion)
   }
 
   /**
@@ -1173,20 +1514,57 @@ export class IncrementalParser {
   }
 
   /** Brings the bracket index across `change`, once per `reparse` call. */
-  private syncBrackets(oldGreen: GreenNode, change: TextChange, newSource: SourceReader): void {
+  private syncBrackets(oldGreen: GreenNode, change: TextChange, newSource: SourceReader, sameBrackets = false): void {
     const inSync = this.bracketsRoot === oldGreen
     // Unkeyed while it is being moved: should the parse callback throw
     // halfway through this call, no later call can mistake the half-moved
     // index for a description of any tree.
     this.bracketsRoot = null
     if (inSync) {
-      this.brackets.applyChange(newSource, change.start, change.end, change.text.length)
+      this.brackets.applyChange(newSource, change.start, change.end, change.text.length, sameBrackets)
     } else {
       this.brackets.rebuild(newSource)
     }
     // Describes `newSource` from here on, whatever the outcome; the key is
     // set once the root that owns that text exists (see `keyed`).
     this.bracketsSynced = true
+  }
+
+  warmBracketParagraph(root: GreenNode, source: string): void {
+    if (!isBracketParagraph(root)) return
+    this.brackets.rebuild(source)
+    this.bracketsRoot = root
+  }
+
+  /** Whether all cold incremental indexes are already synchronized with `root`. */
+  isBracketIndexWarm(root: GreenNode | null): boolean {
+    return root !== null && this.bracketsRoot === root && this.pendingRoot === root && !this.deferredCheckpoints.has(root)
+  }
+
+  /**
+   * Incrementally pre-warm the bracket depth index, deferred checkpoints, and
+   * pending spans for `root`/`source` inside a small idle budget (`maxMs`).
+   * Safe to interrupt with any edit: partial scratch state is discarded
+   * automatically if `root` changes before finish.
+   */
+  prewarmBrackets(root: GreenNode, source: SourceReader, maxMs = 6): boolean {
+    const deferred = this.deferredCheckpoints.get(root)
+    if (deferred) {
+      this.deferredCheckpoints.delete(root)
+      this.rememberCheckpoints(root, deferred.read(), deferred.registryVersion)
+      return false
+    }
+    if (this.bracketsRoot !== root) {
+      const done = this.brackets.prewarmStep(source, maxMs)
+      if (done) this.bracketsRoot = root
+      return false
+    }
+    if (this.pendingRoot !== root) {
+      this.pendingSpans = collectPendingSpans(root)
+      this.pendingRoot = root
+      return true
+    }
+    return true
   }
 
   /**
@@ -1264,8 +1642,125 @@ export class IncrementalParser {
       return fullRebuild('stale-ranges', 0)
     }
 
+    const deferred = this.deferredCheckpoints.get(oldGreen)
+    if (deferred) {
+      this.deferredCheckpoints.delete(oldGreen)
+      if (deferred.registryVersion === registryVersion) this.rememberCheckpoints(oldGreen, deferred.read(), deferred.registryVersion)
+    }
     const stored = this.checkpoints.get(oldGreen)
     const checkpoints = stored?.registryVersion === registryVersion ? stored : undefined
+    if (isParsedRoot(oldRed) && removedText !== undefined) {
+      if (isBracketParagraph(oldGreen) && this.frameVersions.get(oldGreen) === registryVersion) {
+        const window = bracketParagraphWindow(change, removedText, newSource)
+        if (window) {
+          this.syncBrackets(oldGreen, change, newSource, true)
+          const edited = spliceBracketParagraph(oldGreen, change, newSource, this.brackets, window,
+            text => parseCallback(text, { normalizeParagraphs: false, neutralTag: true }))
+          if (edited) {
+            if (registryVersion !== undefined) this.rememberFrameVersion(edited.green, registryVersion)
+            recordExactGreenSplice(edited.green, oldGreen, edited.blockSplice)
+            const beforeBuild = performance.now()
+            const red = buildRedCallback(edited.green)
+            const end = performance.now()
+            return keyed({
+              ...edited, red, affectedNodes: [red], duration: end - startTime, path: 'incremental',
+              timings: { findAffected: 0, safeBoundary: 0, parse: beforeBuild - startTime,
+                buildRed: end - beforeBuild, mutate: 0, other: 0 },
+            })
+          }
+        }
+      }
+      // Fast path for non-bracket, non-newline edits strictly inside a plain text
+      // leaf (plain top-level paragraph OR arbitrarily nested inside rich tags):
+      // O(depth * log_64 C), zero lexer/parser work, zero cold BracketIndex build.
+      const literalLeaf =
+        spliceLiteralParagraph(oldGreen, change, removedText) ??
+        spliceNestedLiteralLeaf(oldGreen, change, removedText, delta)
+      if (literalLeaf) {
+        const { green, blockSplice, window, parseMs } = literalLeaf
+        if (registryVersion !== undefined && this.frameVersions.get(oldGreen) === registryVersion) {
+          this.rememberFrameVersion(green, registryVersion)
+        }
+        if (checkpoints) {
+          const at = delta === 0 ? 0 : checkpoints.after(change.end)
+          this.checkpoints.set(green, delta === 0 ? checkpoints : checkpoints.replace(at, at, [], delta))
+        }
+        if (this.bracketsRoot === oldGreen) {
+          this.brackets.applyChange(newSource, change.start, change.end, change.text.length, true)
+          this.bracketsSynced = true
+        }
+        if (this.pendingRoot === oldGreen) {
+          carriedSpans = this.pendingSpans.shifted(change.start, change.end, delta, [], new Map(), new Map())
+        }
+        recordExactGreenSplice(green, oldGreen, blockSplice)
+        const beforeBuild = performance.now()
+        const red = buildRedCallback(green)
+        const endTime = performance.now()
+        return keyed({
+          green, red, blockSplice, window, affectedNodes: [red],
+          duration: endTime - startTime,
+          timings: { findAffected: 0, safeBoundary: 0, parse: parseMs, buildRed: endTime - beforeBuild,
+            mutate: Math.max(0, beforeBuild - startTime - parseMs), other: 0 },
+          path: 'incremental',
+        })
+      }
+      if (this.frameVersions.get(oldGreen) === registryVersion && registryVersion !== undefined) {
+        const beforeParse = performance.now()
+        const edited = restartFrameEdit(oldGreen, change, newSource, removedText, parseCallback)
+        if (edited) {
+          const beforeBuild = performance.now()
+          const red = buildRedCallback(edited.green)
+          this.rememberFrameVersion(edited.green, registryVersion)
+          if (checkpoints) {
+            this.checkpoints.set(edited.green, checkpoints.replace(
+              checkpoints.after(change.start - 1), checkpoints.after(change.end), [], delta,
+            ))
+          }
+          const end = performance.now()
+          return keyed({
+            ...edited, red, affectedNodes: [red], duration: end - startTime, path: 'incremental',
+            timings: { findAffected: 0, safeBoundary: 0, parse: beforeBuild - beforeParse,
+              buildRed: end - beforeBuild, mutate: 0, other: beforeParse - startTime },
+          })
+        }
+      }
+      const previousFragment = this.lastLiteralFragment
+      const blocks = spliceLiteralBlocks(oldGreen, change, delta, parseCallback,
+        previousFragment?.registryVersion === registryVersion ? previousFragment?.fragment : undefined)
+      const split = blocks ? null : splitLiteralNewlineRun(oldGreen, change)
+      const literal = blocks ?? split ?? spliceLiteralParagraph(oldGreen, change, removedText) ??
+        spliceLiteralLines(oldGreen, change, newSource, delta, parseCallback)
+      if (literal) {
+        const { green, blockSplice, window, parseMs } = literal
+        if (blocks?.fragment) this.lastLiteralFragment = { fragment: blocks.fragment, registryVersion }
+        else if (blocks) this.rememberRemovedLiteral(oldGreen, blockSplice, change, removedText, checkpoints, registryVersion)
+        // Root breaks and tag state are unchanged. A nested span may have
+        // gained newlines, but cannot create a root checkpoint there.
+        if (checkpoints && !split) {
+          if (blocks) {
+            const points = blocks.fragment?.points.map(point => ({ ...point, offset: point.offset + change.start })) ?? []
+            this.checkpoints.set(green, checkpoints.replace(checkpoints.after(change.start), checkpoints.after(change.end), points, delta))
+          } else {
+            const at = delta === 0 ? 0 : checkpoints.after(change.end)
+            this.checkpoints.set(green, delta === 0 ? checkpoints : checkpoints.replace(at, at, [], delta))
+          }
+        }
+        // A same-width edit without brackets also preserves every bracket
+        // summary. Retain a warm index for the next structural edit.
+        this.bracketsSynced = !blocks && delta === 0 && this.bracketsRoot === oldGreen
+        recordExactGreenSplice(green, oldGreen, blockSplice)
+        const beforeBuild = performance.now()
+        const red = buildRedCallback(green)
+        const endTime = performance.now()
+        return keyed({
+          green, red, blockSplice, window, affectedNodes: [red],
+          duration: endTime - startTime,
+          timings: { findAffected: 0, safeBoundary: 0, parse: parseMs, buildRed: endTime - beforeBuild,
+            mutate: Math.max(0, beforeBuild - startTime - parseMs), other: 0 },
+          path: 'incremental',
+        })
+      }
+    }
     const restartEarly = Math.max(change.text.length, change.end - change.start) >= 1024
     const tryRestart = (): ReparseResult | null => {
       if (!checkpoints) return null
@@ -1435,13 +1930,38 @@ export class IncrementalParser {
       )
 
       // No rebasing step: the parsed region has widths, not offsets, so it is
-      // already correct wherever it ends up.
-      const newChildren = parsedRegion.children as readonly GreenNode[]
+      // already correct wherever it ends up. Trim boundary siblings whose green
+      // subtrees are structurally identical so unchanged lookahead neighbors
+      // (e.g. a large [center]/[box] next to an edited paragraph) keep their
+      // original GreenNode/RedNode identity and DOM elements untouched.
+      const rawNewChildren = parsedRegion.children as readonly GreenNode[]
+      let trimFrom = from
+      let trimTo = to
+      let newStart = 0
+      let newEnd = rawNewChildren.length
+      while (trimFrom < trimTo && newStart < newEnd && greenStructurallyEqual(parent.childAt(trimFrom)!, rawNewChildren[newStart])) {
+        trimFrom++
+        newStart++
+      }
+      while (trimFrom < trimTo && newStart < newEnd && greenStructurallyEqual(parent.childAt(trimTo - 1)!, rawNewChildren[newEnd - 1])) {
+        trimTo--
+        newEnd--
+      }
+      const newChildren = newStart === 0 && newEnd === rawNewChildren.length
+        ? rawNewChildren
+        : rawNewChildren.slice(newStart, newEnd)
 
       // ─── 3. Rebuild the spine ───────────────────────────────────
       const tMutate0 = performance.now()
-      const newParent = withChildrenSpliced(parent, from, to, newChildren)
-      const newGreenRoot = spliceGreen(spine, newParent)
+      const newParent = withChildrenSpliced(parent, trimFrom, trimTo, newChildren)
+      recordExactGreenSplice(newParent, parent, {
+        from: trimFrom,
+        oldTo: trimTo,
+        newTo: trimFrom + newChildren.length,
+      })
+      const newGreenRoot = spliceGreen(spine, newParent, (old, next, index) => {
+        recordExactGreenSplice(next, old, { from: index, oldTo: index + 1, newTo: index + 1 })
+      })
       if (checkpoints) {
         // A root text/line window with no tags creates or retires no pending
         // names. Other window proofs may allow changes to pending state, so
@@ -1485,12 +2005,14 @@ export class IncrementalParser {
         // The region, in the coordinates of the text it now describes.
         window: { start: windowStart, end: windowEnd + delta },
         blockSplice: spine.length === 0
-          ? { from, oldTo: to, newTo: from + newChildren.length }
+          ? { from: trimFrom, oldTo: trimTo, newTo: trimFrom + newChildren.length }
           : {
             from: spine[0].index,
             oldTo: spine[0].index + 1,
             newTo: spine[0].index + 1,
-            ...(spine.length === 1 ? { children: { from, oldTo: to, newTo: from + newChildren.length } } : {}),
+            children: spine.length === 1
+              ? { from: trimFrom, oldTo: trimTo, newTo: trimFrom + newChildren.length }
+              : { from: spine[1].index, oldTo: spine[1].index + 1, newTo: spine[1].index + 1 },
           },
       })
     }

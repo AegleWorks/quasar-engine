@@ -29,7 +29,8 @@ import type { NodeKind } from '../Types/core'
 import { GreenNodePool } from '../Syntax/GreenNodePool'
 import { tagToNodeKind, type BBCodeDialect } from './BBCodeToGreenNode'
 import type { BBCodeToken, BBCodeTokenCursor, BBCodeOpenToken, BBCodeCloseToken } from '../Lexer/BBCodeLexer'
-import { createBBCodeScanner } from '../Lexer/BBCodeLexer'
+import { createBBCodeScanner, isRawBBCodeToken } from '../Lexer/BBCodeLexer'
+import { FRAME_CHECKPOINT_DISTANCE, rememberFrame, rememberNeutralTag, type FrameCheckpoint, type FrameResume } from './FrameCheckpoints'
 import { isBlockKind } from './BBCodeToGreenNode'
 import { applyOsuPairing, type OsuListCarrier, type OsuTitleEvent } from '../Osu/osuPairing'
 
@@ -99,6 +100,10 @@ export interface ParseOptions {
   };
   /** Optional initial `autoClosed` tag set when re-parsing a middle block slice. */
   initialAutoClosed?: readonly string[];
+  /** Record parser state between complete children, including inside containers. */
+  frameCheckpoints?: boolean;
+  /** Resume a slice inside existing frames and verify its outgoing state. */
+  frameResume?: FrameResume;
   /** Optional sink populated with end-of-parse stack/auto-close state. */
   parseStateOut?: {
     stackDepthAtEnd: number;
@@ -169,6 +174,9 @@ export function parseTokensToGreen(
   const interner = options.interner ?? null;
   const normalizeParagraphs = options.normalizeParagraphs ?? true;
   const extraTags = options.extraTags;
+  const resume = options.frameResume
+  const captureFrames = options.frameCheckpoints === true
+  const rootPoints = resume?.points ?? (captureFrames ? [] : undefined)
   // Tokens are consumed strictly in order, so a cursor straight off the lexer
   // does: each token dies young instead of sitting in a 54.000-slot array
   // until the tree is built — which is what the collector used to spend a
@@ -226,7 +234,7 @@ export function parseTokensToGreen(
    * La marca se consume al usarla y se borra si la etiqueta se vuelve a abrir,
    * porque entonces el cierre sí es suyo.
    */
-  const autoClosed = new Set<string>(options.initialAutoClosed)
+  const autoClosed = new Set<string>(resume?.start.autoClosed ?? options.initialAutoClosed)
   const recordAutoClosed = options.parseStateOut?.autoClosedAtRootEnd
   const recordAutoClosedSpans = options.parseStateOut?.autoClosedActiveSpans
   const rootCheckpoints = options.parseStateOut?.rootCheckpoints
@@ -257,14 +265,18 @@ export function parseTokensToGreen(
   }
 
   /** Openers left open from here on would nest past `MAX_NESTING_DEPTH`. */
-  const depthLimit = MAX_NESTING_DEPTH - (options.depth ?? 0)
+  const outerDepth = resume ? Math.max(0, resume.tags.length - 1) : 0
+  const resumedTag = resume?.tags[outerDepth]
+  const seedDepth = resumedTag === undefined ? 0 : 1
+  const depthLimit = MAX_NESTING_DEPTH - (options.depth ?? 0) - outerDepth
   /**
    * Openers kept as literal text for being too deep, by tag, still waiting
    * for their closer — which is literal text too, or it would close some
    * outer tag of the same name and reshape the document around it. Emptied
    * whenever a frame closes: those openers were inside it.
    */
-  const overflow = new Map<string, number>()
+  const overflow = new Map<string, number>(resume?.start.overflow)
+  let closedResumeFrame = false
 
   const stack: {
     /** The literal tag name. Closing matches on THIS, not on `kind`: `[centre]`
@@ -278,6 +290,9 @@ export function parseTokensToGreen(
     children: GreenNode[]
     /** Width of the opening delimiter, e.g. 3 for `[b]`, 11 for `[color=red]`. */
     leadingWidth: number
+    contentStart?: number
+    points?: FrameCheckpoint[]
+    resumed?: boolean
     /**
      * `pairing: 'osu'` only. True once a crossing closer has consumed this
      * frame's BODY div (`box`/`spoilerbox` only — see `DIV_UNITS`) while its
@@ -308,7 +323,26 @@ export function parseTokensToGreen(
     carrier?: OsuListCarrier
     /** El cuerpo de la cabeza ya se sintetizó en el primer ítem. */
     carried?: boolean
-  }[] = []
+  }[] = resumedTag === undefined ? [] : [{
+    tag: resumedTag, kind: '', attrs: '', children: [], leadingWidth: 0, contentStart: 0, resumed: true,
+    points: resume!.points,
+  }]
+
+  function checkpoint(offset: number, itemBoundary = false): void {
+    const top = stack[stack.length - 1]
+    if (top?.tag === 'code') return
+    const relative = offset - (top?.contentStart ?? 0)
+    // Dense checkpoints pay off within the freshly edited slice or under a
+    // deep stack, where falling off the incremental path is most expensive.
+    const distance = resume ? 24 : stack.length >= 64 ? 128 : FRAME_CHECKPOINT_DISTANCE
+    // Short inline tags and list items rarely hold a restart window. Avoid
+    // allocating a snapshot for each of them during a cold parse.
+    if (top && !resume && top.points === undefined && relative < distance) return
+    const points = top ? top.points ??= [] : rootPoints!
+    const previous = points[points.length - 1]
+    if (previous && relative - previous.offset < distance) return
+    points.push({ offset: relative, autoClosed: getAutoClosedSnapshot(), overflow: [...overflow], itemBoundary })
+  }
 
   /**
    * Create an internal GreenNode, optionally interning for structural sharing.
@@ -362,12 +396,15 @@ export function parseTokensToGreen(
    */
   function closeFrame(
     frame: {
+      tag: string
       kind: string
       attrs: string
       children: GreenNode[]
       leadingWidth: number
       bodyClosed?: boolean
       tailChildren?: GreenNode[]
+      points?: FrameCheckpoint[]
+      resumed?: boolean
     },
     trailingWidth: number,
   ): GreenNode {
@@ -375,13 +412,18 @@ export function parseTokensToGreen(
     const children = frame.bodyClosed && frame.tailChildren && frame.tailChildren.length > 0
       ? [...frame.children, createNode('box_tail', '', frame.tailChildren, 0, 0)]
       : frame.children
-    return createNode(
+    if (frame.resumed) closedResumeFrame = true
+    const green = createNode(
       frame.kind,
       frame.attrs,
       children,
       frame.leadingWidth,
       trailingWidth,
     )
+    if (captureFrames && (green.innerWidth >= 128 || (frame.points?.length ?? 0) >= 2)) {
+      rememberFrame(green, frame.tag, frame.points)
+    }
+    return green
   }
 
   /**
@@ -591,7 +633,9 @@ export function parseTokensToGreen(
       const pluginKind = extraTags?.get(tok.tag)
       if (pluginKind === undefined) {
         const tagText = source.slice(tok.start, tok.end)
-        addToParent(createLeaf('text', tagText))
+        const leaf = createLeaf('text', tagText)
+        if (resume) rememberNeutralTag(leaf)
+        addToParent(leaf)
         return
       }
       openKind = pluginKind
@@ -602,6 +646,7 @@ export function parseTokensToGreen(
       // one begins and owns no closing delimiter.
       if (stack.length > 0 && stack[stack.length - 1].tag === '*') {
         addToParent(closeFrame(stack.pop()!, 0))
+        if (captureFrames) checkpoint(tok.start, true)
       }
       if (stack.length >= depthLimit) {
         keepTooDeep(tok)
@@ -648,6 +693,7 @@ export function parseTokensToGreen(
         attrs: tok.attrs,
         children: [],
         leadingWidth: tok.end - tok.start,
+        contentStart: tok.end,
       })
       // `pairing: 'osu'`: el primer ítem de una lista PORTADORA abre dentro de
       // sí el cuerpo de la cabeza que `parseList` capturó a través del cierre
@@ -707,6 +753,7 @@ export function parseTokensToGreen(
       attrs,
       children: [],
       leadingWidth: tok.end - tok.start,
+      contentStart: tok.end,
       carrier: listCarriers?.get(tok.start),
     })
 
@@ -859,6 +906,7 @@ export function parseTokensToGreen(
         // now kept as literal text, exactly as unknown tags already were
         // (see the `custom` branch above), which is also what the user
         // typed and therefore what they expect to see.
+        if (outerDepth && resume!.tags.includes(tok.tag)) closedResumeFrame = true
         addToParent(createLeaf('text', source.slice(tok.start, tok.end)))
       }
     }
@@ -866,9 +914,13 @@ export function parseTokensToGreen(
 
   let tok = next()
   while (tok !== null) {
+    if (captureFrames && source.charCodeAt(tok.start) === 91 && !isRawBBCodeToken(tok) &&
+      !(tok.kind === 'open' && tok.tag === '*' && stack[stack.length - 1]?.tag === '*')) checkpoint(tok.start)
 
     // ── Newline token(s) ─────────────────────────────────────
     if (tok.kind === 'newline') {
+      // The first newline in a run has a different kind from the rest.
+      if (captureFrames) checkpoint(tok.start)
       // Count consecutive newlines and emit semantic nodes.
       // NO SUPPRESSION for inline context — the tree must preserve
       // ALL source information. The HTMLRenderer handles inline-safe
@@ -935,6 +987,23 @@ export function parseTokensToGreen(
     }
   }
 
+  if (resume) {
+    if (resume.end.itemBoundary && stack.length === seedDepth + 1 && stack[stack.length - 1]?.tag === '*') {
+      addToParent(closeFrame(stack.pop()!, 0))
+    }
+    const framesMatch = !closedResumeFrame && stack.length === seedDepth &&
+      autoClosed.size === (resume.end.autoClosed?.length ?? 0) &&
+      (resume.end.autoClosed?.every(tag => autoClosed.has(tag)) ?? true)
+    resume.matched = framesMatch &&
+      overflow.size === resume.end.overflow.length &&
+      resume.end.overflow.every(([tag, count]) => overflow.get(tag) === count)
+    if (framesMatch && !resume.matched && resume.captureOverflow) resume.outgoingOverflow = [...overflow]
+    if (resume.tags.length) return createNode('document', '', currentBucket())
+    // A root checkpoint also promises that an unchanged suffix cannot join a
+    // newly pending paragraph on this side of the cut.
+    if (normalizeParagraphs && root.length && !breaksParagraph(root[root.length - 1].kind)) resume.matched = false
+  }
+
   if (options.parseStateOut) {
     if (recordAutoClosedSpans && autoClosedSpanStart !== -1) {
       recordAutoClosedSpans.push(autoClosedSpanStart, source.length)
@@ -958,10 +1027,28 @@ export function parseTokensToGreen(
   // Normalize root inline nodes into paragraphs
   const normalizedRoot: GreenNode[] = []
   let currentParagraph: GreenNode[] = []
+  const documentPoints: FrameCheckpoint[] | undefined = captureFrames ? [] : undefined
+  let rawPoint = 0
+  let normalizedOffset = 0
+
+  const appendNormalized = (node: GreenNode) => {
+    if (documentPoints && rootPoints) {
+      const end = normalizedOffset + node.width
+      const paragraphPoints: FrameCheckpoint[] | undefined = node.kind === 'paragraph' ? [] : undefined
+      for (; rawPoint < rootPoints.length && rootPoints[rawPoint].offset < end; rawPoint++) {
+        const point = rootPoints[rawPoint]
+        if (point.offset === normalizedOffset) documentPoints.push(point)
+        paragraphPoints?.push({ ...point, offset: point.offset - normalizedOffset })
+      }
+      if (paragraphPoints && paragraphPoints.length >= 2) rememberFrame(node, '', paragraphPoints)
+      normalizedOffset = end
+    }
+    normalizedRoot.push(node)
+  }
 
   const flushParagraph = () => {
     if (currentParagraph.length > 0) {
-      normalizedRoot.push(createNode('paragraph', '', currentParagraph))
+      appendNormalized(createNode('paragraph', '', currentParagraph))
       currentParagraph = []
     }
   }
@@ -981,9 +1068,9 @@ export function parseTokensToGreen(
     // ese texto en dos `paragraph` cuando osu! real lo muestra como una sola
     // corrida ("hola mundo"). Queda inline — invisible igual, HTMLRenderer
     // se encarga de comerse los saltos a su alrededor vía `NEWLINE_RULES`.
-    if (isBlockKind(child.kind as NodeKind) || child.kind === 'empty_line' || child.kind === 'discarded_tag') {
+    if (breaksParagraph(child.kind)) {
       flushParagraph()
-      normalizedRoot.push(child)
+      appendNormalized(child)
     } else {
       currentParagraph.push(child)
     }
@@ -995,7 +1082,18 @@ export function parseTokensToGreen(
   // parser dropped — an orphaned closing tag, most commonly — silently
   // shrank the document. Every token now lands somewhere in the tree, so the
   // children genuinely cover `[0..source.length]` and the root can say so.
-  return createNode('document', '', normalizedRoot)
+  const green = createNode('document', '', normalizedRoot)
+  if (documentPoints) {
+    if (resume) {
+      resume.points.length = 0
+      for (const point of documentPoints) resume.points.push(point)
+    } else rememberFrame(green, '', documentPoints)
+  }
+  return green
+}
+
+export function breaksParagraph(kind: string): boolean {
+  return isBlockKind(kind as NodeKind) || kind === 'empty_line' || kind === 'discarded_tag'
 }
 
 /**

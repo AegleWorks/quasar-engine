@@ -36,6 +36,7 @@ export { RedNode, NO_DIAGNOSTICS, NO_METADATA } from './Syntax/RedNode'
 // Offsets are the tree's currency; line/column is the reader's. `SourceText`
 // owns the translation (including CRLF, which is where hand-rolled copies
 // drift), and `formatDiagnostic` renders a diagnostic the way a compiler does.
+export { EditedText, type SourceReader } from './Source/EditedText'
 export {
   SourceText,
   formatDiagnostic,
@@ -134,11 +135,26 @@ export { BBCodeExporter, MILIASTRY_ONLY_TAGS, LYNE_ONLY_TAGS, type ExportTarget,
 export { BBBlocksExporter, type UIBBBlock } from './Visitors/BBBlocksExporter'
 export { HTMLRenderer, type HTMLRendererOptions } from './Visitors/HTMLRenderer'
 export { CODE_LEAF_PREFIX, editableCodeEdges, SWALLOWED_NEWLINE_ATTR, TERMINAL_LINE_ATTR, TEXT_LEAF_ATTR, TITLE_LEAF_PREFIX } from './Visitors/domMarkers'
-export { getBlockSplice, getBlockWindow, registerBlockWindow } from './Incremental/BlockSplice'
-export { hasLiteralAlignmentLines } from './Syntax/PlainBlocks'
+export { getBlockSplice, getBlockWindow, hasOnlyLiteralEditsSince, rebaseBlockWindow, registerBlockWindow } from './Incremental/BlockSplice'
+export {
+  bbCodeLineStartHint, bbCodePayloadsNear, compileBBCodePages, compileLiteralBBCodePages, MIN_PAGED_SOURCE, offsetInBBCodePages, type BBCodePages,
+} from './BBCode/BBCodePages'
+export { blockBoundaryKind, closesBlockBoundary, compiledBlockBoundaries, type BlockBoundarySummary } from './BBCode/BlockBoundaries'
+export { hasLiteralAlignmentLines, hasWindowedLiteralLines, isParsedRoot } from './Syntax/PlainBlocks'
 export { findPreviewTextLeaf } from './Visitors/PreviewTextLeaves'
 export { morphHTML, morphElement } from './Visitors/DOMMorpher'
 export { patchBlocksInto, clearPatchCache, type PatchBlocksOptions, type PatchBlocksStats } from './Visitors/BlockPatcher'
+export { RunSumTree, type RunEntry, type RunEntryKind, type RunLookupHit } from './Visitors/RunSumTree'
+export {
+  HeightSumTree,
+  ViewportVirtualizer,
+  sliceRootForViewport,
+  type HeightLookupHit,
+  type ViewportSlice,
+  type ViewportSpec,
+  type ViewportSyncResult,
+  type ViewportVirtualizerOptions,
+} from './Visitors/ViewportVirtualizer'
 export { SVGRenderer } from './Visitors/SVGRenderer'
 export { MarkdownExporter } from './Visitors/MarkdownExporter'
 export { JSONExporter } from './Visitors/JSONExporter'

@@ -323,14 +323,16 @@ export class RedNode {
       chain.push(n)
       n = n.parent
     }
-    for (let i = chain.length - 1; i >= 0; i--) {
-      const ancestor = chain[i]
-      const delta = ancestor._lazyShift
-      if (delta === 0) continue
-      ancestor._lazyShift = 0
-      ancestor.moveBy(delta)
-      RedNode.shiftDescendants(ancestor, delta)
-    }
+    for (let i = chain.length - 1; i >= 0; i--) chain[i].materializeOwnShift()
+  }
+
+  /** Settle this node once every ancestor on the current path is settled. */
+  private materializeOwnShift(): void {
+    const delta = this._lazyShift
+    if (delta === 0) return
+    this._lazyShift = 0
+    this.moveBy(delta)
+    RedNode.shiftDescendants(this, delta)
   }
 
   // ─── Mutation boundary ───────────────────────────────────
@@ -451,9 +453,20 @@ export class RedNode {
     if (this._redTree !== null) {
       if (this._childrenArr !== null) return this._childrenArr[index]
       this.materialize()
-      return redSumAt(this._redTree, index, this._start + this.green.leadingWidth, this)
+      return this.indexedChildAt(index, this._start + this.green.leadingWidth)
     }
     return this._childrenArr![index]
+  }
+
+  private indexedChildAt(index: number, innerStart: number): RedNode | undefined {
+    const tree = this._redTree!
+    const child = redSumAt(tree, index, innerStart, this)
+    // A projected unary frame already has the entire child array after its
+    // first lookup. Subsequent revision projections can reuse it immediately.
+    if (child && 'items' in tree && tree.green.count === 1) {
+      this._childrenArr = tree.items as readonly RedNode[]
+    }
+    return child
   }
 
   /** Slice children `[start, end)` in O(log N + K) without flattening a RedSumTree. */
@@ -560,12 +573,23 @@ export class RedNode {
    */
   findNodeAtOffset(offset: number): RedNode | null {
     this.materialize()
+    return this.findAtSettledOffset(offset)
+  }
+
+  /** Exact body text at an offset. Rich titles are projected separately. */
+  findTextLeafAtOffset(offset: number): RedNode | null {
+    this.materialize()
+    const hit = this.findAtSettledOffset(offset, false)
+    return hit?.kind === 'text' && hit.green.width > 0 ? hit : null
+  }
+
+  private findAtSettledOffset(offset: number, includeTitles = true): RedNode | null {
     const start = this._start
     const end = start + this.green.width
     const isEndOfDocument = offset === end && this.parent === null
     if ((offset < start || offset >= end) && !isEndOfDocument) return null
 
-    const titleNodes = this.metadata?.titleNodes as RedNode[] | undefined
+    const titleNodes = includeTitles ? this.metadata?.titleNodes as RedNode[] | undefined : undefined
     if (titleNodes) {
       for (const titleChild of titleNodes) {
         const found = titleChild.findNodeAtOffset(offset)
@@ -589,9 +613,24 @@ export class RedNode {
           if (hit.offset + gChild.width <= rel) idx++
         }
         if (idx < count) {
-          const child = this.childAt(idx)
+          // The descent just settled this path. Indexed reads can use the
+          // known parent offset without climbing to the root at each level.
+          const standard = this.childAt === RedNode.prototype.childAt
+          const child = standard
+            ? this._childrenArr !== null
+              ? this._childrenArr[idx]
+              : this.indexedChildAt(idx, innerStart)
+            : this.childAt(idx)
           if (child) {
-            const found = child.findNodeAtOffset(offset)
+            let found: RedNode | null
+            if (standard && child.parent === this && child.findNodeAtOffset === RedNode.prototype.findNodeAtOffset) {
+              child.materializeOwnShift()
+              found = child.findAtSettledOffset(offset, includeTitles)
+            } else if (includeTitles) found = child.findNodeAtOffset(offset)
+            else {
+              child.materialize()
+              found = child.findAtSettledOffset(offset, false)
+            }
             if (found) return found
           }
         }

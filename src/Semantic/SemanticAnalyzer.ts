@@ -1202,6 +1202,14 @@ interface AnalysisSnapshot {
   documentScoped: boolean
 }
 
+/** Sparse node bindings from one analyzed revision, without the traversal index. */
+export interface RevisionDiagnostics {
+  readonly dialect: BBCodeDialect
+  readonly validatorsVersion: number
+  readonly tokensVersion: number
+  readonly bindings: readonly { node: RedNode | null; items: readonly Diagnostic[] }[]
+}
+
 /** Every node of the tree by id — the index `allNodes` hands out. */
 function indexNodes(root: RedNode): Map<string, RedNode> {
   const index = new Map<string, RedNode>()
@@ -1214,6 +1222,36 @@ function isAttached(node: RedNode, root: RedNode): boolean {
   let n: RedNode = node
   while (n.parent !== null) n = n.parent
   return n === root
+}
+
+/**
+ * Resolve retained diagnostics directly through the current Red pages before
+ * considering a sync of every sibling. Snapshot offsets are relative to the
+ * old revision, so outside its dirty interval there are only two translations.
+ */
+function syncSparseDependencies(
+  snapshot: AnalysisSnapshot, root: RedNode, sourceLength: number, window: SourceSpan, visited: Set<RedNode>,
+): boolean {
+  const { literals, openers, closers, gradients } = snapshot.candidates
+  if (gradients.length || snapshot.diagNodes.length + literals.length + openers.length + closers.length > 64) return false
+  const delta = sourceLength - snapshot.source.length
+  const oldEnd = window.end - delta
+  const retained = (node: RedNode, oldStart: number): boolean => {
+    if (visited.has(node)) return true
+    if (oldStart >= window.start && oldStart < oldEnd) return false
+    const offset = oldStart < window.start ? oldStart : oldStart + delta
+    for (let found = root.findNodeAtOffset(offset); found; found = found.parent) {
+      if (found === node) return true
+    }
+    return false
+  }
+  for (let i = 0; i < snapshot.diagNodes.length; i++) {
+    if (!retained(snapshot.diagNodes[i], snapshot.diagStarts[i])) return false
+  }
+  for (const group of [literals, openers, closers]) {
+    for (const item of group) if (!retained(item.node, item.start)) return false
+  }
+  return true
 }
 
 function depthOf(node: RedNode): number {
@@ -1496,6 +1534,7 @@ export class SemanticAnalyzer {
   private _validatorsVersion = 0
   private _tokensVersion = 0
   private _snapshot: AnalysisSnapshot | null = null
+  private restoredNodes: RedNode[] = []
 
   get tokens(): TokenSource | undefined {
     return this._tokens
@@ -1602,6 +1641,35 @@ export class SemanticAnalyzer {
     )
   }
 
+  captureRevisionDiagnostics(root: RedNode): RevisionDiagnostics | undefined {
+    const snapshot = this._snapshot
+    if (!snapshot || snapshot.root !== root || !this.revisionDiagnosticsAreCurrent(snapshot)) return
+    return {
+      dialect: snapshot.dialect,
+      validatorsVersion: snapshot.validatorsVersion,
+      tokensVersion: snapshot.tokensVersion,
+      bindings: snapshot.diagNodes.map(node => ({
+        node: node === root ? null : node,
+        items: node.diagnostics.slice(),
+      })),
+    }
+  }
+
+  revisionDiagnosticsAreCurrent(state: Pick<RevisionDiagnostics, 'dialect' | 'validatorsVersion' | 'tokensVersion'>): boolean {
+    return state.dialect === this.dialect && state.validatorsVersion === this._validatorsVersion &&
+      state.tokensVersion === this._tokensVersion
+  }
+
+  restoreRevisionDiagnostics(state: RevisionDiagnostics, root: RedNode): void {
+    for (const node of this._snapshot?.diagNodes ?? this.restoredNodes) node.diagnostics = NO_DIAGNOSTICS
+    this._snapshot = null
+    this.restoredNodes = state.bindings.map(binding => {
+      const node = binding.node ?? root
+      node.diagnostics = binding.items.slice()
+      return node
+    })
+  }
+
   /**
    * Analyze a Red Tree and produce diagnostics — every node, from scratch.
    *
@@ -1614,6 +1682,7 @@ export class SemanticAnalyzer {
     source: string,
     tokensOrOptions?: TokenSource | { tokens?: TokenSource },
   ): IndexedAnalyzeResult {
+    this.restoredNodes = []
     if (tokensOrOptions !== undefined) {
       if (
         typeof tokensOrOptions === 'object' &&
@@ -1729,10 +1798,16 @@ export class SemanticAnalyzer {
       previous.openers.length > 0 || previous.closers.length > 0 || previous.gradients.length > 0
 
     // ── 1. The window ──
-    const fresh = emptyCandidates()
+    let fresh = emptyCandidates()
     const visited: RedNode[] = []
-    descendWindow(root, root.range.start, false, window, source, fresh, visited, syncKept)
-    const visitedSet = new Set<RedNode>(visited)
+    descendWindow(root, root.range.start, false, window, source, fresh, visited, false)
+    let visitedSet = new Set<RedNode>(visited)
+    if (syncKept && !syncSparseDependencies(snapshot, root, source.length, window, visitedSet)) {
+      fresh = emptyCandidates()
+      visited.length = 0
+      descendWindow(root, root.range.start, false, window, source, fresh, visited, true)
+      visitedSet = new Set(visited)
+    }
 
     // ── 2. Kept candidates, at their current offsets ──
     // `shiftById` remembers how far each kept candidate moved, for the diff.

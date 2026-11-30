@@ -11,17 +11,26 @@ function remember(leaves: Map<string, Element>, id: string, element: Element): v
 }
 
 export function findPreviewTextLeaf(container: HTMLElement, id: string): Element | null {
+  return findPreviewTextLeafIn(container, container, id)
+}
+
+/**
+ * Same O(1) cache as {@link findPreviewTextLeaf}, but on cache miss searches
+ * only inside `scope` (e.g. a single paragraph/line element) instead of
+ * walking the entire document container.
+ */
+export function findPreviewTextLeafIn(container: HTMLElement, scope: Element, id: string): Element | null {
   let leaves = mountedLeaves.get(container)
   if (leaves === undefined) {
     leaves = new Map()
     mountedLeaves.set(container, leaves)
   }
   const hit = leaves.get(id)
-  if (hit && hit.getAttribute(TEXT_LEAF_ATTR) === id && container.contains(hit)) return hit
-  if (hit) leaves.delete(id)
+  if (hit && hit.getAttribute(TEXT_LEAF_ATTR) === id && scope.contains(hit)) return hit
+  if (hit && !container.contains(hit)) leaves.delete(id)
 
   const escaped = id.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
-  const element = container.querySelector(`[${TEXT_LEAF_ATTR}="${escaped}"]`)
+  const element = scope.querySelector(`[${TEXT_LEAF_ATTR}="${escaped}"]`)
   if (element) remember(leaves, id, element)
   return element
 }

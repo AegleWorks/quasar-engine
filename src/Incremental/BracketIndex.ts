@@ -59,6 +59,63 @@ const MIN_PIECE = TARGET_PIECE / 4
 const SUPER_SIZE = 32
 const SUPER_SHIFT = 5 // log2(32)
 
+interface PrewarmChunk {
+  readonly text: string
+  readonly from: number
+  readonly to: number
+}
+
+interface PrewarmState {
+  readonly source: SourceReader
+  readonly chunks: PrewarmChunk[]
+  chunkIdx: number
+  chunkPos: number
+  pendingLen: number
+  pendingSum: number
+  pendingDip: number
+  readonly lengths: number[]
+  readonly sums: number[]
+  readonly dips: number[]
+}
+
+/** Module-local scratch outputs for `scanSpanInto` (zero-allocation, non-reentrant). */
+let scanSumOut = 0
+let scanDipOut = 0
+
+/**
+ * Scan `[from, to)` of a flat JS string using V8's native SIMD `indexOf` for
+ * `'['` and `']'`, writing `(sum, dip)` into `scanSumOut`/`scanDipOut` with
+ * zero heap allocations.
+ */
+function scanSpanInto(
+  text: string,
+  from: number,
+  to: number,
+  initSum: number,
+  initDip: number,
+): void {
+  let sum = initSum
+  let dip = initDip
+  let nextOpen = text.indexOf('[', from)
+  if (nextOpen >= to) nextOpen = -1
+  let nextClose = text.indexOf(']', from)
+  if (nextClose >= to) nextClose = -1
+  while (nextOpen !== -1 || nextClose !== -1) {
+    if (nextOpen !== -1 && (nextClose === -1 || nextOpen < nextClose)) {
+      sum++
+      nextOpen = text.indexOf('[', nextOpen + 1)
+      if (nextOpen >= to) nextOpen = -1
+    } else {
+      sum--
+      if (sum < dip) dip = sum
+      nextClose = text.indexOf(']', nextClose + 1)
+      if (nextClose >= to) nextClose = -1
+    }
+  }
+  scanSumOut = sum
+  scanDipOut = dip
+}
+
 export class BracketDepthIndex {
   /** Length of each piece, in characters. Pieces partition `[0, length)`. */
   private lengths: number[] = []
@@ -73,6 +130,7 @@ export class BracketDepthIndex {
   /** First superblock index needing recomputation, or `Infinity` when clean. */
   private superDirtyFrom = Number.POSITIVE_INFINITY
   private _length = 0
+  private prewarm: PrewarmState | null = null
 
   /**
    * Characters read by the last `depthAt` — the tail of one piece, never the
@@ -91,17 +149,141 @@ export class BracketDepthIndex {
     return this.lengths.length
   }
 
-  /** Describe `source` from scratch. O(n) — one scan, the same the query used to be. */
+  /**
+   * Describe `source` from scratch using zero-copy chunk traversal and SIMD
+   * `indexOf` scanning (no `EditedText.slice` allocations across pieces).
+   */
   rebuild(source: SourceReader): void {
+    this.prewarm = null
     this.lengths.length = 0
     this.sums.length = 0
     this.dips.length = 0
     this._length = source.length
-    for (let at = 0; at < source.length; at += TARGET_PIECE) {
-      this.pushPiece(source, at, Math.min(source.length, at + TARGET_PIECE))
+    if (typeof source === 'string') {
+      const n = source.length
+      for (let at = 0; at < n; at += TARGET_PIECE) {
+        this.pushStringPiece(source, at, Math.min(n, at + TARGET_PIECE))
+      }
+    } else {
+      let pendingLen = 0
+      let pendingSum = 0
+      let pendingDip = 0
+      source.forEachChunk((text, from, to) => {
+        let pos = from
+        while (pos < to) {
+          const need = TARGET_PIECE - pendingLen
+          const end = pos + need < to ? pos + need : to
+          scanSpanInto(text, pos, end, pendingSum, pendingDip)
+          pendingLen += end - pos
+          pendingSum = scanSumOut
+          pendingDip = scanDipOut
+          pos = end
+          if (pendingLen >= TARGET_PIECE) {
+            this.lengths.push(pendingLen)
+            this.sums.push(pendingSum)
+            this.dips.push(pendingDip)
+            pendingLen = 0
+            pendingSum = 0
+            pendingDip = 0
+          }
+        }
+      })
+      if (pendingLen > 0) {
+        this.lengths.push(pendingLen)
+        this.sums.push(pendingSum)
+        this.dips.push(pendingDip)
+      }
     }
     this.superDirtyFrom = 0
     this.syncSupers()
+  }
+
+  /**
+   * Incrementally build the index for `source` in small time-budgeted idle
+   * slices (default 6 ms). Returns `true` once the index is completely built
+   * and atomically committed; `false` when more idle slices remain.
+   */
+  prewarmStep(source: SourceReader, maxMs = 6): boolean {
+    if (source.length === 0) {
+      this.rebuild(source)
+      return true
+    }
+    let state = this.prewarm
+    if (state === null || state.source !== source) {
+      const chunks: PrewarmChunk[] = []
+      if (typeof source === 'string') {
+        chunks.push({ text: source, from: 0, to: source.length })
+      } else {
+        source.forEachChunk((text, from, to) => {
+          chunks.push({ text, from, to })
+        })
+      }
+      state = {
+        source,
+        chunks,
+        chunkIdx: 0,
+        chunkPos: chunks.length > 0 ? chunks[0].from : 0,
+        pendingLen: 0,
+        pendingSum: 0,
+        pendingDip: 0,
+        lengths: [],
+        sums: [],
+        dips: [],
+      }
+      this.prewarm = state
+    }
+
+    const deadline = performance.now() + Math.max(0.5, maxMs)
+    let piecesScanned = 0
+    while (state.chunkIdx < state.chunks.length) {
+      const chunk = state.chunks[state.chunkIdx]
+      let pos = state.chunkPos
+      const to = chunk.to
+      while (pos < to) {
+        const need = TARGET_PIECE - state.pendingLen
+        const end = pos + need < to ? pos + need : to
+        scanSpanInto(chunk.text, pos, end, state.pendingSum, state.pendingDip)
+        state.pendingLen += end - pos
+        state.pendingSum = scanSumOut
+        state.pendingDip = scanDipOut
+        pos = end
+        if (state.pendingLen >= TARGET_PIECE) {
+          state.lengths.push(state.pendingLen)
+          state.sums.push(state.pendingSum)
+          state.dips.push(state.pendingDip)
+          state.pendingLen = 0
+          state.pendingSum = 0
+          state.pendingDip = 0
+          if ((++piecesScanned & 15) === 0 && performance.now() >= deadline) {
+            state.chunkPos = pos
+            return false
+          }
+        }
+      }
+      state.chunkIdx++
+      state.chunkPos = state.chunkIdx < state.chunks.length ? state.chunks[state.chunkIdx].from : 0
+    }
+
+    if (state.pendingLen > 0) {
+      state.lengths.push(state.pendingLen)
+      state.sums.push(state.pendingSum)
+      state.dips.push(state.pendingDip)
+    }
+
+    // Atomically commit the finished index.
+    this.lengths = state.lengths
+    this.sums = state.sums
+    this.dips = state.dips
+    this._length = source.length
+    this.prewarm = null
+    this.superDirtyFrom = 0
+    this.syncSupers()
+    return true
+  }
+
+  /** Discard any in-progress idle prewarm state. */
+  cancelPrewarm(): void {
+    this.prewarm = null
   }
 
   /** Recompute superblock summaries from `superDirtyFrom` onward. */
@@ -156,7 +338,8 @@ export class BracketDepthIndex {
    * ends up as several normal pieces, not one giant one that every later
    * query near it would have to scan.
    */
-  applyChange(newSource: SourceReader, start: number, endOld: number, insertedLength: number): void {
+  applyChange(newSource: SourceReader, start: number, endOld: number, insertedLength: number, sameBrackets = false): void {
+    this.prewarm = null
     const delta = insertedLength - (endOld - start)
     const oldLength = this._length
     if (endOld > oldLength || start > endOld || newSource.length !== oldLength + delta) {
@@ -195,6 +378,13 @@ export class BracketDepthIndex {
     const newEnd = pieceEnd + delta
     const removed = lengths.length === 0 ? 0 : j - i + 1
     const oldCount = lengths.length
+    if (sameBrackets && removed === 1 && newEnd - pieceStart >= MIN_PIECE && newEnd - pieceStart <= MAX_PIECE) {
+      // The relative ordering of every bracket in the piece is unchanged.
+      lengths[i] += delta
+      this.superLengths[i >> SUPER_SHIFT] += delta
+      this._length = newSource.length
+      return
+    }
     this.spliceSummaries(i, removed, newSource, pieceStart, newEnd)
     this._length = newSource.length
 
@@ -308,26 +498,61 @@ export class BracketDepthIndex {
     return min
   }
 
+  /** Find the first closing bracket at depth zero after an opening bracket. */
+  matchingClose(source: SourceReader, opener: number): number {
+    if (this.superDirtyFrom !== Number.POSITIVE_INFINITY) this.syncSupers()
+    const from = opener + 1
+    let offset = 0
+    let piece = 0
+    let balance = 0
+    while (piece < this.lengths.length) {
+      if ((piece & (SUPER_SIZE - 1)) === 0) {
+        const group = piece >> SUPER_SHIFT
+        const end = offset + this.superLengths[group]
+        if (end <= from || (offset >= from && balance + this.superDips[group] >= 0)) {
+          if (end > from) balance += this.superSums[group]
+          offset = end
+          piece += SUPER_SIZE
+          continue
+        }
+      }
+      const end = offset + this.lengths[piece]
+      if (end > from) {
+        if (offset >= from && balance + this.dips[piece] >= 0) {
+          balance += this.sums[piece]
+        } else {
+          const start = Math.max(offset, from)
+          const text = typeof source === 'string' ? source : source.slice(start, end)
+          const base = typeof source === 'string' ? 0 : start
+          for (let at = start; at < end; at++) {
+            const code = text.charCodeAt(at - base)
+            if (code === 91 /* [ */) balance++
+            else if (code === 93 /* ] */ && --balance < 0) return at
+          }
+        }
+      }
+      offset = end
+      piece++
+    }
+    return -1
+  }
+
+  /** Summarise `[from, to)` of a flat string via SIMD `indexOf` and append as a piece. */
+  private pushStringPiece(text: string, from: number, to: number): void {
+    scanSpanInto(text, from, to, 0, 0)
+    this.lengths.push(to - from)
+    this.sums.push(scanSumOut)
+    this.dips.push(scanDipOut)
+  }
+
   /** Summarise `[from, to)` of `source` and append it as a piece. */
   private pushPiece(source: SourceReader, from: number, to: number): void {
     if (typeof source !== 'string') {
-      source = source.slice(from, to)
-      from = 0
-      to = source.length
+      const sliced = source.slice(from, to)
+      this.pushStringPiece(sliced, 0, sliced.length)
+      return
     }
-    let sum = 0
-    let dip = 0
-    for (let k = from; k < to; k++) {
-      const c = source.charCodeAt(k)
-      if (c === 91 /* [ */) sum++
-      else if (c === 93 /* ] */) {
-        sum--
-        if (sum < dip) dip = sum
-      }
-    }
-    this.lengths.push(to - from)
-    this.sums.push(sum)
-    this.dips.push(dip)
+    this.pushStringPiece(source, from, to)
   }
 
   /**

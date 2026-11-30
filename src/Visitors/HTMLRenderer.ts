@@ -735,6 +735,54 @@ export class HTMLRenderer extends Visitor<string> {
       !this.options.timestampResolver
   }
 
+  /** Whether top-level blocks can be patched incrementally via RunSumTree slices. */
+  supportsRichBlockSplices(): boolean {
+    return this.constructor === HTMLRenderer && this.render === HTMLRenderer.prototype.render &&
+      !this.collapseBlankRuns
+  }
+
+  /** Whether this renderer uses osu! dialect layout rules (edge trimming / spanning links). */
+  isOsuDialect(): boolean {
+    return this.isOsu()
+  }
+
+  /** Whether a container with `lineHandles` can render a line-aligned slice of its children directly. */
+  supportsHierarchicalContainerPatch(): boolean {
+    return this.constructor === HTMLRenderer && this.render === HTMLRenderer.prototype.render &&
+      !this.isOsu() && !this.collapseBlankRuns &&
+      this.options.lineHandles === true &&
+      (this.options.idMode ?? HTMLRenderer.idMode) !== 'none'
+  }
+
+  /**
+   * Render a line-aligned child slice `[from, to)` of a line-bearing container
+   * (`box`, `spoilerbox`, `quote`, `center`, `left`, `right`, `notice`) without
+   * flattening `parent.children` or re-rendering untouched lines.
+   */
+  renderContainerLineSlice(parent: RedNode, from: number, to: number): string | null {
+    if (!this.supportsHierarchicalContainerPatch() || !bearsLines(parent)) return null
+    const count = parent.childCount
+    if (from < 0 || to > count || from > to) return null
+    if (from > 0 && !breaksLine(parent.green.childAt(from - 1)!.kind)) return null
+    if (to < count && !breaksLine(parent.green.childAt(to)!.kind)) return null
+    if (count > 0 && parent.green.childAt(count - 1)?.kind === 'box_tail') return null
+    this.beginRender(parent)
+    const slice = parent.sliceChildren(from, to)
+    return this.renderLines(parent, slice)
+  }
+
+  /** Markup wrapping an unescaped literal paragraph, independent of its text. */
+  literalParagraphFrame(paragraph: RedNode, leaf: RedNode) {
+    const attribute = this.idAttr(paragraph)
+    const leafId = this.options.textLeafIds ? leaf.id : null
+    return {
+      head: `<span${attribute} class="bb-paragraph">` + (leafId ? `<span ${TEXT_LEAF_ATTR}="${leafId}">` : ''),
+      tail: leafId ? '</span></span>' : '</span>',
+      blockId: attribute ? paragraph.id : null,
+      leafId,
+    }
+  }
+
   supportsEditableRunPatches(): boolean {
     return this.constructor === HTMLRenderer && this.render === HTMLRenderer.prototype.render &&
       this.options.textLeafIds === true && !this.isOsu()
@@ -744,9 +792,10 @@ export class HTMLRenderer extends Visitor<string> {
   renderEditedLines(
     node: RedNode, oldNode: GreenNode, previous: string, oldId: string, edit: NonNullable<BlockSplice['children']>,
   ): { html: string; before: string; after: string } | null {
+    const quote = node.kind === 'quote' && !node.text && !oldNode.text && !node.metadata?.source
     if (!this.supportsPlainBlockSplices() || !this.supportsEditableRunPatches() || !this.options.lineHandles ||
       (this.options.idMode ?? HTMLRenderer.idMode) === 'none' ||
-      (node.kind !== 'center' && node.kind !== 'left' && node.kind !== 'right')) return null
+      (!quote && node.kind !== 'center' && node.kind !== 'left' && node.kind !== 'right')) return null
 
     // Extend to complete lines, bounding the work and preserving both seams.
     let { from, newTo: to } = edit
@@ -771,7 +820,10 @@ export class HTMLRenderer extends Visitor<string> {
       children.some(child => !isLiteralLine(child.green))) return null
     const left = `<br${this.idAttr(node.childAt(from - 1)!)}>`
     const right = `<br${this.idAttr(node.childAt(to)!)}>`
-    const opening = `<div data-node-id="${oldId}" style="text-align:${node.kind};">`
+    const open = (id: string) => quote
+      ? `<blockquote${id}>`
+      : `<div${id} style="text-align:${node.kind};">`
+    const opening = open(` data-node-id="${oldId}"`)
     if (!previous.startsWith(opening)) return null
     const start = previous.indexOf(left, opening.length)
     if (start < 0) return null
@@ -781,7 +833,7 @@ export class HTMLRenderer extends Visitor<string> {
 
     this.beginRender(node)
     const after = this.renderLines(node, children)
-    const html = `<div${this.idAttr(node)} style="text-align:${node.kind};">` +
+    const html = open(this.idAttr(node)) +
       previous.slice(opening.length, bodyStart) + after + previous.slice(end)
     return { html, before: previous.slice(bodyStart, end), after }
   }
@@ -1593,16 +1645,41 @@ export class HTMLRenderer extends Visitor<string> {
       : this.wrapInline('span', node, this.colorStyle(node))
   }
 
+  /**
+   * `style="color:…;"` by colour value, and `style="font-size:…;"` by size.
+   *
+   * A gradient paints one span per character, so the same handful of values is
+   * asked for thousands of times: the 547 KB fixture has 12 360 colour nodes
+   * over 611 distinct colours and 1 680 size nodes over 22 distinct sizes. The
+   * answer depends only on the value (and the dialect, fixed per renderer), and
+   * `sanitizeColor`/`osuCssColor`/`sanitizeFontSize` were re-parsing it every
+   * time. Values that start with `$` are left out: a token can be redefined by
+   * `setTokens`, and a stale entry would paint the old value.
+   *
+   * Bounded so a pathological document cannot retain one string per colour: at
+   * the cap the cache simply stops growing and the next documents start fresh
+   * when this renderer is replaced.
+   */
+  private readonly colorStyleByValue = new Map<string, string>()
+  private readonly fontSizeStyleByValue = new Map<string, string>()
+  private static readonly STYLE_CACHE_MAX = 4096
+
   private colorStyle(node: RedNode): string {
     // Bajo osu! manda HTMLPurifier, no `sanitizeColor`: un nombre que no está
     // en su tabla deja el `<span>` SIN `style` (`[color=rose]`), y `abc`/
     // `abcdef` se publican como `#abc`/`#abcdef`. Un `$token` se resuelve
     // antes, como en `renderColor`.
     const raw = nodeAttrValue(node, 'color')
+    const cached = this.colorStyleByValue.get(raw)
+    if (cached !== undefined) return cached
     const color = this.options.dialect === 'osu'
       ? osuCssColor(resolveTokenValue(raw, this.tokenResolver))
       : sanitizeColor(raw, this.tokenResolver)
-    return color ? `style="color:${color};"` : ''
+    const style = color ? `style="color:${color};"` : ''
+    if (!raw.startsWith('$') && this.colorStyleByValue.size < HTMLRenderer.STYLE_CACHE_MAX) {
+      this.colorStyleByValue.set(raw, style)
+    }
+    return style
   }
 
   private fontSizeStyle(node: RedNode): string {
@@ -1610,8 +1687,14 @@ export class HTMLRenderer extends Visitor<string> {
     // 200 % for `[size=100000]`, and the sanitizer's 4-digit bound would rather
     // drop it than show a size the published page does have.
     const capped = clampFontSizeForRender(nodeAttrValue(node, 'size'), this.options.dialect)
+    const cached = this.fontSizeStyleByValue.get(capped)
+    if (cached !== undefined) return cached
     const size = sanitizeFontSize(capped, this.tokenResolver)
-    return size ? `style="font-size:${clampFontSizeForRender(size, this.options.dialect)}%;"` : ''
+    const style = size ? `style="font-size:${clampFontSizeForRender(size, this.options.dialect)}%;"` : ''
+    if (!capped.startsWith('$') && this.fontSizeStyleByValue.size < HTMLRenderer.STYLE_CACHE_MAX) {
+      this.fontSizeStyleByValue.set(capped, style)
+    }
+    return style
   }
 
   private fontStyle(node: RedNode): string {

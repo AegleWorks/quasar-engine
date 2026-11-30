@@ -38,6 +38,8 @@ export interface DocumentEvent {
   nodeId?: NodeId
   nodeMatch?: NodeMatch | null
   change?: TextChange
+  /** Exact, sequential offsets for a batched change. */
+  changes?: readonly TextChange[]
   operations?: Operation[]
   /**
    * Where the change came from: `'local'` for user editing, anything else for
