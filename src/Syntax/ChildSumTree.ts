@@ -598,6 +598,30 @@ export function buildRedSumTree(
   return buildRec(green, startOffset, 0)
 }
 
+/** Wrap an already-built flat `RedNode[]` into a `RedSumNode` mirroring `green`. */
+export function wrapRedSumTree(green: GreenSumNode, nodes: readonly RedNode[], parent: RedNode): RedSumNode {
+  let cursor = 0
+  const wrap = (g: GreenSumNode): RedSumNode => {
+    if (g.height === 0) {
+      const len = (g as GreenSumLeaf).items.length
+      const items = new Array<RedNode>(len)
+      for (let i = 0; i < len; i++) {
+        const r = nodes[cursor]
+        r.parent = parent
+        r.setIdxCache(cursor)
+        items[i] = r
+        cursor++
+      }
+      return { height: 0, green: g as GreenSumLeaf, items }
+    }
+    const gKids = (g as GreenSumBranch).children
+    const kids = new Array<RedSumNode>(gKids.length)
+    for (let i = 0; i < gKids.length; i++) kids[i] = wrap(gKids[i])
+    return { height: g.height, green: g as GreenSumBranch, children: kids }
+  }
+  return wrap(green)
+}
+
 /**
  * Reconcile a new `GreenSumNode` against the previous `RedSumNode` in **O(log N)**.
  *
@@ -1025,4 +1049,253 @@ export function flattenRedSumTree(
   }
   visit(root)
   return out
+}
+
+export interface RedSumDiff {
+  /** Shared prefix length (first differing child index in both `prev` and `next`). */
+  readonly lo: number
+  /** Exclusive end of the differing span in `prev`. */
+  readonly prevHi: number
+  /** Exclusive end of the differing span in `next`. */
+  readonly nextHi: number
+}
+
+interface RedCursorFrame {
+  node: RedSumBranch
+  index: number
+}
+
+function readyRed(node: RedSumNode): RedSumLeaf | RedSumBranch | null {
+  return 'items' in node || 'children' in node ? node : (node.realized ?? null)
+}
+
+function leafItemsEqual(
+  aNode: RedSumNode,
+  aIdx: number,
+  bNode: RedSumNode,
+  bIdx: number,
+): boolean {
+  const ra = readyRed(aNode)
+  const rb = readyRed(bNode)
+  const itemA = ra && 'items' in ra ? ra.items[aIdx] : undefined
+  const itemB = rb && 'items' in rb ? rb.items[bIdx] : undefined
+  if (itemA !== undefined && itemB !== undefined) return itemA === itemB
+  // When either side is a lazy unrealized DeferredRedSum slot, structural
+  // sharing of the underlying GreenNode leaf proves the slot was adopted.
+  return (aNode.green as GreenSumLeaf).items[aIdx] === (bNode.green as GreenSumLeaf).items[bIdx]
+}
+
+/**
+ * Diff two persistent `RedSumNode` B-trees by reference identity in O(log₆₄ B).
+ *
+ * Skips entire untouched B-tree branches/leaves in O(1) whenever `a === b`,
+ * descending only along the single path where the edit occurred. Never flattens
+ * either tree and never realizes untouched `DeferredRedSum` pages.
+ *
+ * Returns `null` when both trees are identical by reference, otherwise the
+ * minimal unexpanded differing window `[lo, prevHi)` / `[lo, nextHi)`.
+ */
+export function diffRedSumTrees(prev: RedSumNode, next: RedSumNode): RedSumDiff | null {
+  if (prev === next) return null
+
+  const prevCount = prev.green.count
+  const nextCount = next.green.count
+  const minCount = Math.min(prevCount, nextCount)
+
+  // ── 1. Prefix match (left → right) ────────────────────────────
+  let lo = 0
+  {
+    const aStack: RedCursorFrame[] = []
+    const bStack: RedCursorFrame[] = []
+    let aCur: RedSumNode | null = prev
+    let bCur: RedSumNode | null = next
+    let aLeafIdx = 0
+    let bLeafIdx = 0
+
+    const advanceA = (): void => {
+      aLeafIdx = 0
+      while (aStack.length > 0) {
+        const top = aStack[aStack.length - 1]
+        if (top.index + 1 < top.node.children.length) {
+          top.index++
+          aCur = top.node.children[top.index]
+          return
+        }
+        aStack.pop()
+      }
+      aCur = null
+    }
+
+    const advanceB = (): void => {
+      bLeafIdx = 0
+      while (bStack.length > 0) {
+        const top = bStack[bStack.length - 1]
+        if (top.index + 1 < top.node.children.length) {
+          top.index++
+          bCur = top.node.children[top.index]
+          return
+        }
+        bStack.pop()
+      }
+      bCur = null
+    }
+
+    while (aCur !== null && bCur !== null && lo < minCount) {
+      // Whole-subtree identity fast path (O(1) skip of up to 64^h blocks)
+      if (aLeafIdx === 0 && bLeafIdx === 0 && aCur === bCur) {
+        lo += aCur.green.count
+        advanceA()
+        advanceB()
+        continue
+      }
+
+      // Descend branches until both cursors sit on height-0 leaves
+      if (aCur.height > bCur.height) {
+        const ready = readyRed(aCur)
+        if (!ready || 'items' in ready) break
+        aStack.push({ node: ready, index: 0 })
+        aCur = ready.children[0]
+        continue
+      }
+      if (bCur.height > aCur.height) {
+        const ready = readyRed(bCur)
+        if (!ready || 'items' in ready) break
+        bStack.push({ node: ready, index: 0 })
+        bCur = ready.children[0]
+        continue
+      }
+      if (aCur.height > 0) {
+        const ra = readyRed(aCur)
+        const rb = readyRed(bCur)
+        if (!ra || !rb || 'items' in ra || 'items' in rb) break
+        aStack.push({ node: ra, index: 0 })
+        bStack.push({ node: rb, index: 0 })
+        aCur = ra.children[0]
+        bCur = rb.children[0]
+        continue
+      }
+
+      // Both are height-0 leaves: compare realized RedNodes (or GreenNodes if unrealized)
+      const aLen = aCur.green.count
+      const bLen = bCur.green.count
+      let mismatched = false
+      while (aLeafIdx < aLen && bLeafIdx < bLen) {
+        if (!leafItemsEqual(aCur, aLeafIdx, bCur, bLeafIdx)) {
+          mismatched = true
+          break
+        }
+        lo++
+        aLeafIdx++
+        bLeafIdx++
+      }
+      if (mismatched) break
+      if (aLeafIdx >= aLen) advanceA()
+      if (bLeafIdx >= bLen) advanceB()
+    }
+  }
+
+  if (lo === prevCount && lo === nextCount) return null
+
+  // ── 2. Suffix match (right → left), bounded by `minCount - lo` ─
+  const maxSuffix = minCount - lo
+  let suffix = 0
+  if (maxSuffix > 0) {
+    const aStack: RedCursorFrame[] = []
+    const bStack: RedCursorFrame[] = []
+    let aCur: RedSumNode | null = prev
+    let bCur: RedSumNode | null = next
+    let aLeafPos = -1 // -1 means "at right edge of current leaf (not yet entered)"
+    let bLeafPos = -1
+
+    const retreatA = (): void => {
+      aLeafPos = -1
+      while (aStack.length > 0) {
+        const top = aStack[aStack.length - 1]
+        if (top.index > 0) {
+          top.index--
+          aCur = top.node.children[top.index]
+          return
+        }
+        aStack.pop()
+      }
+      aCur = null
+    }
+
+    const retreatB = (): void => {
+      bLeafPos = -1
+      while (bStack.length > 0) {
+        const top = bStack[bStack.length - 1]
+        if (top.index > 0) {
+          top.index--
+          bCur = top.node.children[top.index]
+          return
+        }
+        bStack.pop()
+      }
+      bCur = null
+    }
+
+    while (aCur !== null && bCur !== null && suffix < maxSuffix) {
+      const rem = maxSuffix - suffix
+      if (aLeafPos === -1 && bLeafPos === -1 && aCur === bCur && aCur.green.count <= rem) {
+        suffix += aCur.green.count
+        retreatA()
+        retreatB()
+        continue
+      }
+
+      if (aCur.height > bCur.height) {
+        const ready = readyRed(aCur)
+        if (!ready || 'items' in ready) break
+        const last = ready.children.length - 1
+        aStack.push({ node: ready, index: last })
+        aCur = ready.children[last]
+        continue
+      }
+      if (bCur.height > aCur.height) {
+        const ready = readyRed(bCur)
+        if (!ready || 'items' in ready) break
+        const last = ready.children.length - 1
+        bStack.push({ node: ready, index: last })
+        bCur = ready.children[last]
+        continue
+      }
+      if (aCur.height > 0) {
+        const ra = readyRed(aCur)
+        const rb = readyRed(bCur)
+        if (!ra || !rb || 'items' in ra || 'items' in rb) break
+        const lastA = ra.children.length - 1
+        const lastB = rb.children.length - 1
+        aStack.push({ node: ra, index: lastA })
+        bStack.push({ node: rb, index: lastB })
+        aCur = ra.children[lastA]
+        bCur = rb.children[lastB]
+        continue
+      }
+
+      const aLen = aCur.green.count
+      const bLen = bCur.green.count
+      if (aLeafPos === -1) aLeafPos = aLen - 1
+      if (bLeafPos === -1) bLeafPos = bLen - 1
+      let mismatched = false
+      while (aLeafPos >= 0 && bLeafPos >= 0 && suffix < maxSuffix) {
+        if (!leafItemsEqual(aCur, aLeafPos, bCur, bLeafPos)) {
+          mismatched = true
+          break
+        }
+        suffix++
+        aLeafPos--
+        bLeafPos--
+      }
+      if (mismatched || suffix >= maxSuffix) break
+      if (aLeafPos < 0) retreatA()
+      if (bLeafPos < 0) retreatB()
+    }
+  }
+
+  return {
+    lo,
+    prevHi: prevCount - suffix,
+    nextHi: nextCount - suffix,
+  }
 }

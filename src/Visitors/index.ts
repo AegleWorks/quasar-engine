@@ -2,7 +2,15 @@ export { Visitor } from './Visitor'
 export type { VisitorContext } from './Visitor'
 export { BBCodeExporter } from './BBCodeExporter'
 export { HTMLRenderer } from './HTMLRenderer'
-export { morphHTML, morphElement } from './DOMMorpher'
+export { morphHTML, morphElement, morphWindowSpan } from './DOMMorpher'
+export {
+  computeWindow,
+  morphRedRange,
+  clearWindowedMorphCache,
+  type WindowRange,
+  type MorphRedRangeOptions,
+  type MorphRedRangeResult,
+} from './windowedMorph'
 export { patchBlocksInto, clearPatchCache, type PatchBlocksOptions, type PatchBlocksStats } from './BlockPatcher'
 export { RunSumTree, type RunEntry, type RunEntryKind, type RunLookupHit } from './RunSumTree'
 export {

@@ -55,24 +55,61 @@ export function alignmentOf(node: RedNode): Alignment | null {
   return KIND_ALIGNMENT[node.kind] ?? null
 }
 
-function contentChildren(host: RedNode): RedNode[] {
-  return host.children.filter((child) => !LAYOUT_KINDS.has(child.kind))
-}
-
 /**
  * Whether `host` is the OWN alignment of `[start, end]`, and not the one of a
  * larger section. A `[centre]` with two lines is the section's, even when the
  * selection sits in the first: stripping it would move the second as well.
+ *
+ * Scans from both ends without flattening `host.children` so a giant
+ * `[centre]` wrapping a multi-MB document costs O(1) child reads instead of
+ * flattening and filtering tens of thousands of nodes.
  */
 function owns(host: RedNode, start: number, end: number): boolean {
-  const content = contentChildren(host)
-  if (content.length === 0) return false
-  // Selecting the whole content of the tag makes it the selection's.
-  const first = content[0].range.start
-  const last = content[content.length - 1].range.end
+  const count = host.green ? host.childCount : host.children.length
+  if (count === 0) return false
+
+  let firstIdx = -1
+  let lastIdx = -1
+  if (host.green) {
+    for (let i = 0; i < count; i++) {
+      if (!LAYOUT_KINDS.has(host.green.childAt(i)!.kind)) {
+        firstIdx = i
+        break
+      }
+    }
+    if (firstIdx === -1) return false
+    for (let i = count - 1; i >= firstIdx; i--) {
+      if (!LAYOUT_KINDS.has(host.green.childAt(i)!.kind)) {
+        lastIdx = i
+        break
+      }
+    }
+    const firstNode = host.childAt(firstIdx)!
+    const lastNode = firstIdx === lastIdx ? firstNode : host.childAt(lastIdx)!
+    const first = firstNode.range.start
+    const last = lastNode.range.end
+    if (start <= first && last <= end) return true
+    return firstIdx === lastIdx && first <= start && end <= last
+  }
+
+  const children = host.children
+  for (let i = 0; i < count; i++) {
+    if (!LAYOUT_KINDS.has(children[i].kind)) {
+      firstIdx = i
+      break
+    }
+  }
+  if (firstIdx === -1) return false
+  for (let i = count - 1; i >= firstIdx; i--) {
+    if (!LAYOUT_KINDS.has(children[i].kind)) {
+      lastIdx = i
+      break
+    }
+  }
+  const first = children[firstIdx].range.start
+  const last = children[lastIdx].range.end
   if (start <= first && last <= end) return true
-  // Or the tag wraps a single child, and the selection is inside it.
-  return content.length === 1 && content[0].range.start <= start && end <= content[0].range.end
+  return firstIdx === lastIdx && first <= start && end <= last
 }
 
 /** The alignment ANY ancestor imposes at `offset`, own or inherited. */

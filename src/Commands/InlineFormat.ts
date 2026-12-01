@@ -67,24 +67,179 @@ const FORMAT_OF_KIND: Readonly<Record<string, ToggleFormat>> = Object.fromEntrie
 /** The toolbar's order, so the active set never depends on the walk. */
 const FORMATS: readonly ToggleFormat[] = ['bold', 'italic', 'underline', 'strikethrough', 'inlineCode']
 
+const FORMAT_BIT_BOLD = 1 << 0
+const FORMAT_BIT_ITALIC = 1 << 1
+const FORMAT_BIT_UNDERLINE = 1 << 2
+const FORMAT_BIT_STRIKETHROUGH = 1 << 3
+const FORMAT_BIT_INLINE_CODE = 1 << 4
+const ALL_FORMATS_MASK =
+  FORMAT_BIT_BOLD |
+  FORMAT_BIT_ITALIC |
+  FORMAT_BIT_UNDERLINE |
+  FORMAT_BIT_STRIKETHROUGH |
+  FORMAT_BIT_INLINE_CODE
+
+function formatBitOfKind(kind: string): number {
+  switch (kind) {
+    case 'bold': return FORMAT_BIT_BOLD
+    case 'italic': return FORMAT_BIT_ITALIC
+    case 'underline': return FORMAT_BIT_UNDERLINE
+    case 'strikethrough': return FORMAT_BIT_STRIKETHROUGH
+    case 'inline_code': return FORMAT_BIT_INLINE_CODE
+    default: return 0
+  }
+}
+
 /**
  * The formats that already cover `[start, end]`, for marking the toolbar's
  * buttons. Only a tag that fully contains the range counts: a selection that
  * crosses out of `[b]` is not bold — that is the same rule the toggle uses to
  * decide between ON and OFF, so the button never lies about what a click does.
+ *
+ * Single-pass bitmask walk with binary child jumps and early exit:
+ * - Jumps directly to the first child intersecting `from` via `GreenNode.findChildAtRelOffset`
+ *   without flattening persistent `RedSumTree`s.
+ * - Exits immediately the moment `remainingMask` drops to 0 (typically on the
+ *   first plain text leaf — O(log N) even on a 5M-char select-all).
+ * - Skips entire subtrees whose inherited format mask already satisfies every
+ *   remaining candidate bit once at least one run has been observed.
  */
 export function inlineFormatsAt(root: RedNode | null, start: number, end = start): ToggleFormat[] {
   if (!root) return []
   const from = Math.min(start, end)
   const to = Math.max(start, end)
   if (to <= from) return []
-  const runs: Run[] = []
-  runsIn(root, from, to, runs)
-  if (runs.length === 0) return []
-  // The same question the toggle asks: if every run is already covered, the
-  // button is pressed and a click takes the format off. This counts a tag
-  // INSIDE the node too (a [color] whose whole content is [i] is italic).
-  return FORMATS.filter((format) => runs.every((run) => covered(run, KIND[format])))
+
+  let remainingMask = ALL_FORMATS_MASK
+  let hasRun = false
+
+  // Fast path: walk immutable GreenNodes directly — zero RedNode allocation,
+  // zero RedSumTree flattening, zero lazy-shift materialization.
+  if (root.green) {
+    const visitGreen = (
+      g: RedNode['green'],
+      nodeStart: number,
+      inheritedMask: number,
+    ): void => {
+      if (remainingMask === 0) return
+      const nodeEnd = nodeStart + g.width
+      if (nodeEnd <= from || nodeStart >= to) return
+
+      const kind = g.kind
+      const nextMask = inheritedMask | formatBitOfKind(kind)
+      if (hasRun && (remainingMask & ~nextMask) === 0) return
+
+      if (kind === 'text') {
+        const s = from > nodeStart ? from : nodeStart
+        const e = to < nodeEnd ? to : nodeEnd
+        if (e > s) {
+          hasRun = true
+          remainingMask &= nextMask
+        }
+        return
+      }
+      if (isLineBreak(kind)) return
+
+      const childCount = g.childCount
+      if (childCount === 0) return
+
+      if (!hasRun && kind !== 'document' && !isBlockKind(kind as NodeKind) && nodeStart >= from && nodeEnd <= to) {
+        hasRun = true
+        if ((remainingMask & ~nextMask) === 0) return
+      }
+
+      const innerStart = nodeStart + g.leadingWidth
+      const innerEnd = nodeEnd - g.trailingWidth
+      if (innerEnd <= from || innerStart >= to) return
+
+      const rel = from > innerStart ? from - innerStart : 0
+      const hit = g.findChildAtRelOffset(rel)
+      let i = hit.index
+      let pos = innerStart + hit.offset
+      while (i < childCount) {
+        const w = g.childAt(i)!.width
+        if (pos + w > from) break
+        pos += w
+        i++
+      }
+      for (; i < childCount && remainingMask !== 0; i++) {
+        const gChild = g.childAt(i)!
+        if (pos >= to) break
+        const cEnd = pos + gChild.width
+        if (cEnd > from) {
+          const cKind = gChild.kind
+          if (!isLineBreak(cKind)) {
+            const cMask = nextMask | formatBitOfKind(cKind)
+            if (hasRun && (remainingMask & ~cMask) === 0) {
+              pos = cEnd
+              continue
+            }
+            if (cKind === 'text') {
+              const s = from > pos ? from : pos
+              const e = to < cEnd ? to : cEnd
+              if (e > s) {
+                hasRun = true
+                remainingMask &= nextMask
+              }
+            } else {
+              visitGreen(gChild, pos, nextMask)
+            }
+          }
+        }
+        pos = cEnd
+      }
+    }
+
+    visitGreen(root.green, root.range.start, 0)
+  } else {
+    const visit = (node: RedNode, inheritedMask: number): void => {
+      if (remainingMask === 0) return
+      const r = node.range
+      if (r.end <= from || r.start >= to) return
+
+      const kind = node.kind
+      const nextMask = inheritedMask | formatBitOfKind(kind)
+      if (hasRun && (remainingMask & ~nextMask) === 0) return
+
+      if (kind === 'text') {
+        const s = from > r.start ? from : r.start
+        const e = to < r.end ? to : r.end
+        if (e > s) {
+          hasRun = true
+          remainingMask &= nextMask
+        }
+        return
+      }
+      if (isLineBreak(kind)) return
+
+      const children = node.children
+      if (children.length === 0) return
+
+      if (!hasRun && kind !== 'document' && !isBlockKind(kind as NodeKind) && r.start >= from && r.end <= to) {
+        hasRun = true
+        if ((remainingMask & ~nextMask) === 0) return
+      }
+
+      for (let i = 0; i < children.length && remainingMask !== 0; i++) {
+        const child = children[i]
+        if (child.range.end <= from) continue
+        if (child.range.start >= to) break
+        visit(child, nextMask)
+      }
+    }
+
+    visit(root, 0)
+  }
+
+  if (!hasRun || remainingMask === 0) return []
+
+  const result: ToggleFormat[] = []
+  if (remainingMask & FORMAT_BIT_BOLD) result.push('bold')
+  if (remainingMask & FORMAT_BIT_ITALIC) result.push('italic')
+  if (remainingMask & FORMAT_BIT_UNDERLINE) result.push('underline')
+  if (remainingMask & FORMAT_BIT_STRIKETHROUGH) result.push('strikethrough')
+  if (remainingMask & FORMAT_BIT_INLINE_CODE) result.push('inlineCode')
+  return result
 }
 
 /**

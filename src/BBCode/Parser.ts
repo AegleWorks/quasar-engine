@@ -25,6 +25,7 @@
  */
 
 import { GreenNode, greenNode, greenLeaf } from '../Syntax/GreenNode'
+import type { SourceReader } from '../Source/EditedText'
 import type { NodeKind } from '../Types/core'
 import { GreenNodePool } from '../Syntax/GreenNodePool'
 import { tagToNodeKind, type BBCodeDialect } from './BBCodeToGreenNode'
@@ -166,7 +167,7 @@ function drain(cursor: BBCodeTokenCursor): BBCodeToken[] {
 
 export function parseTokensToGreen(
   input: BBCodeToken[] | BBCodeTokenCursor,
-  source: string,
+  source: SourceReader,
   options: ParseOptions = {}
 ): GreenNode {
   const strictMode = options.strictMode ?? false;
@@ -208,7 +209,7 @@ export function parseTokensToGreen(
       const sink = new Map<number, OsuTitleEvent[]>()
       const carriers = new Map<number, OsuListCarrier>()
       const headItems = new Map<number, OsuListCarrier>()
-      next = arrayCursor(applyOsuPairing(Array.isArray(input) ? input : drain(input), source, {
+      next = arrayCursor(applyOsuPairing(Array.isArray(input) ? input : drain(input), source.toString(), {
         titleEvents: sink,
         listCarriers: carriers,
         listHeadItems: headItems,

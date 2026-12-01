@@ -41,6 +41,7 @@
 
 import { RedNode } from '../Syntax/RedNode'
 import type { GreenNode } from '../Syntax/GreenNode'
+import { diffRedSumTrees } from '../Syntax/ChildSumTree'
 import { isPlainBlock, isPlainDocument } from '../Syntax/PlainBlocks'
 import { getBlockWindow, getMountedBlockSplice, hasOnlyLiteralEditsSince, rebaseBlockWindow, type BlockSplice, type BlockWindow } from '../Incremental/BlockSplice'
 import { HTMLRenderer } from './HTMLRenderer'
@@ -152,6 +153,8 @@ interface PatchCache {
   /** False after a RunSumTree fast-path edit skipped O(B) legacy array/map maintenance. */
   legacySynced: boolean
   renderedRoot: GreenNode | null
+  /** Last painted Red root, enabling O(log₆₄ B) `diffRedSumTrees` when no `change` range was attached. */
+  renderedRedRoot: RedNode | null
   renderedWindow?: BlockWindow
   renderer: HTMLRenderer | null
   sourceStart: number
@@ -223,6 +226,7 @@ function getCache(container: HTMLElement): PatchCache {
       runTree: null,
       legacySynced: true,
       renderedRoot: null,
+      renderedRedRoot: null,
       renderer: null,
       sourceStart: 0,
       plainRenderer: null,
@@ -1143,6 +1147,24 @@ const SAFE_LEAF_PATCH_ANCESTORS: ReadonlySet<string> = new Set([
 const MIN_HIERARCHICAL_CHILDREN = 32
 const bodyIdIndices = new WeakMap<Element, Map<string, Element>>()
 
+/** Patterns that trigger osu! autolinking or inline newline conversion in a text leaf. */
+const OSU_DIRECT_LEAF_UNSAFE = /:\/\/|www\.|@|\r|\n/i
+
+/** Whether a child node can alter osu! newline-swallowing of an adjacent `spacing`/`empty_line`. */
+function isOsuNewlineAffecting(child: GreenNode | undefined): boolean {
+  if (!child) return true
+  const k = child.kind
+  if (k === 'text') {
+    return child.text.length >= 6 && child.text.charCodeAt(0) === 91 && child.text.charCodeAt(1) === 47
+  }
+  return k === 'discarded_tag' || k === 'discarded_box_close' || breaksLine(k)
+}
+
+function hasOsuBoxTitleTag(node: RedNode): boolean {
+  if (node.kind !== 'box' && node.kind !== 'boxw' && node.kind !== 'spoilerbox') return false
+  return typeof node.metadata?.rawTitle === 'string' && node.metadata.rawTitle.includes('[')
+}
+
 /**
  * O(depth) direct DOM text-leaf patcher for `splice.nestedLeaf`.
  *
@@ -1165,7 +1187,8 @@ function patchNestedTextLeaf(
   if (splice.oldTo !== splice.from + 1 || splice.newTo !== splice.from + 1) return null
   const runTree = cache.runTree
   if (runTree === null || cache.renderer !== renderer || cache.idMode !== HTMLRenderer.idMode) return null
-  if (!renderer.supportsPlainBlockSplices() || !renderer.supportsEditableRunPatches()) return null
+  if (!renderer.supportsNestedLeafPatch()) return null
+  const isOsu = renderer.isOsuDialect()
 
   const window = getBlockWindow(root)
   const count = window ? window.to - window.from : root.childCount
@@ -1203,6 +1226,15 @@ function patchNestedTextLeaf(
     // Bare `[url]text[/url]` derives `href` from child text; formatted box titles mint fresh title node IDs.
     if (oldCur.kind === 'url' && oldCur.text === '') return null
     if ((oldCur.metadata?.titleNodes as unknown[] | undefined)?.length) return null
+    if (isOsu && (oldCur.kind === 'box' || oldCur.kind === 'boxw' || oldCur.kind === 'spoilerbox')) {
+      if (
+        hasOsuBoxTitleTag(oldCur) ||
+        oldCur.green.childAt(0)?.kind === 'title_div' ||
+        oldCur.green.childAt(oldCur.childCount - 1)?.kind === 'box_tail'
+      ) {
+        return null
+      }
+    }
 
     ancestors.push({ oldNode: oldCur, newNode: newCur })
     const childIdx = path[depth + 1]
@@ -1221,6 +1253,20 @@ function patchNestedTextLeaf(
   const oldText = oldLeaf.text
   const newText = newLeaf.text
   if (!oldText || !newText || NON_DIRECT_TEXT.test(oldText) || NON_DIRECT_TEXT.test(newText)) return null
+  if (isOsu) {
+    if (OSU_DIRECT_LEAF_UNSAFE.test(oldText) || OSU_DIRECT_LEAF_UNSAFE.test(newText)) return null
+    // Guard against adjacent sibling leaves whose osu! autolink target could span into this leaf.
+    const leafParent = ancestors[ancestors.length - 1].oldNode.green
+    const leafIdx = path[path.length - 1]
+    if (leafIdx > 0) {
+      const prevG = leafParent.childAt(leafIdx - 1)
+      if (prevG && prevG.kind === 'text' && OSU_DIRECT_LEAF_UNSAFE.test(prevG.text)) return null
+    }
+    if (leafIdx + 1 < leafParent.childCount) {
+      const nextG = leafParent.childAt(leafIdx + 1)
+      if (nextG && nextG.kind === 'text' && OSU_DIRECT_LEAF_UNSAFE.test(nextG.text)) return null
+    }
+  }
 
   // Locate the live `<span data-bb-leaf="oldLeaf.id">` in O(1) via WeakMap cache.
   const leafEl = findPreviewTextLeafIn(container, topEl, oldLeaf.id)
@@ -1250,7 +1296,9 @@ function patchNestedTextLeaf(
     }
     if (
       curEl.localName === 'div' &&
-      (curEl.classList.contains('bb-box-body') || curEl.classList.contains('bbcode-box-body')) &&
+      (curEl.classList.contains('bb-box-body') ||
+        curEl.classList.contains('bbcode-box-body') ||
+        curEl.classList.contains('bbcode-spoilerbox__body')) &&
       ancestors[ancIdx].oldNode.kind !== 'center' &&
       ancestors[ancIdx].oldNode.kind !== 'left' &&
       ancestors[ancIdx].oldNode.kind !== 'right' &&
@@ -1273,7 +1321,8 @@ function patchNestedTextLeaf(
       (oldNode.kind === 'box' || oldNode.kind === 'boxw' || oldNode.kind === 'spoilerbox') &&
       oldNode.id !== newNode.id
     ) {
-      if (curEl.localName !== 'details') return null
+      const isOsuBoxEl = isOsu && curEl.localName === 'div' && curEl.classList.contains('js-spoilerbox')
+      if (!isOsuBoxEl && curEl.localName !== 'details') return null
       const titleLeaf = findTitleLeafInSummary(curEl.firstElementChild, `t${oldNode.id}`)
       if (titleLeaf) {
         titleUpdates.push({ el: titleLeaf, oldId: `t${oldNode.id}`, newId: `t${newNode.id}` })
@@ -1403,6 +1452,7 @@ function patchHierarchicalContainer(
     oldNode.green.childAt(oldNode.childCount - 1)?.kind === 'box_tail') return null
 
   // Resolve the body element and optional fixed header node (titled quote).
+  const isOsu = renderer.isOsuDialect()
   let bodyEl: Element | null = null
   let headerNode: Node | null = null
   let titleLeaf: Element | null = null
@@ -1410,13 +1460,35 @@ function patchHierarchicalContainer(
   const newId = node.id
 
   if (node.kind === 'box' || node.kind === 'boxw' || node.kind === 'spoilerbox') {
-    if (element.localName !== 'details' || element.childElementCount !== 2) return null
-    const candidate = element.lastElementChild
-    if (!candidate || candidate.localName !== 'div' ||
-      (!candidate.classList.contains('bbcode-box-body') && !candidate.classList.contains('bb-box-body'))) return null
-    bodyEl = candidate
-    if (oldId && newId && oldId !== newId) {
-      titleLeaf = findTitleLeafInSummary(element.firstElementChild, `t${oldId}`)
+    if (isOsu) {
+      if (
+        hasOsuBoxTitleTag(node) ||
+        hasOsuBoxTitleTag(oldNode) ||
+        node.green.childAt(0)?.kind === 'title_div' ||
+        oldNode.green.childAt(0)?.kind === 'title_div'
+      ) {
+        return null
+      }
+      if (element.localName !== 'div' || !element.classList.contains('js-spoilerbox') || element.childElementCount !== 2) {
+        return null
+      }
+      const candidate = element.lastElementChild
+      if (!candidate || candidate.localName !== 'div' || !candidate.classList.contains('bbcode-spoilerbox__body')) {
+        return null
+      }
+      bodyEl = candidate
+      if (oldId && newId && oldId !== newId) {
+        titleLeaf = findTitleLeafInSummary(element.firstElementChild, `t${oldId}`)
+      }
+    } else {
+      if (element.localName !== 'details' || element.childElementCount !== 2) return null
+      const candidate = element.lastElementChild
+      if (!candidate || candidate.localName !== 'div' ||
+        (!candidate.classList.contains('bbcode-box-body') && !candidate.classList.contains('bb-box-body'))) return null
+      bodyEl = candidate
+      if (oldId && newId && oldId !== newId) {
+        titleLeaf = findTitleLeafInSummary(element.firstElementChild, `t${oldId}`)
+      }
     }
   } else if (node.kind === 'quote') {
     if (element.localName !== 'blockquote') return null
@@ -1465,6 +1537,7 @@ function patchHierarchicalContainer(
   let foundLeft = false
   for (let tries = 0; tries < 16; tries++) {
     if (cFrom === 0) {
+      if (isOsu) return null
       leftDom = headerNode
       foundLeft = true
       break
@@ -1472,7 +1545,13 @@ function patchHierarchicalContainer(
     const anchorIdx = cFrom - 1
     const leftChild = node.childAt(anchorIdx)
     const oldLeftChild = oldNode.childAt(anchorIdx)
-    if (leftChild && leftChild === oldLeftChild) {
+    if (
+      leftChild &&
+      leftChild === oldLeftChild &&
+      (!isOsu ||
+        !isNewlineNode(leftChild) ||
+        (!isOsuNewlineAffecting(node.green.childAt(cFrom)) && !isOsuNewlineAffecting(oldNode.green.childAt(cFrom))))
+    ) {
       const cand = idMap.get(leftChild.id)
       if (cand && cand.parentElement === bodyEl) {
         leftDom = cand
@@ -1490,6 +1569,7 @@ function patchHierarchicalContainer(
   for (let tries = 0; tries < 16; tries++) {
     const cOldTo = cNewTo - delta
     if (cNewTo >= totalChildren) {
+      if (isOsu) return null
       if (cOldTo !== oldNode.childCount) return null
       rightDom = null
       foundRight = true
@@ -1497,7 +1577,14 @@ function patchHierarchicalContainer(
     }
     const rightChild = node.childAt(cNewTo)
     const oldRightChild = oldNode.childAt(cOldTo)
-    if (rightChild && rightChild === oldRightChild) {
+    if (
+      rightChild &&
+      rightChild === oldRightChild &&
+      (!isOsu ||
+        !isNewlineNode(rightChild) ||
+        (!isOsuNewlineAffecting(node.green.childAt(cNewTo - 1)) &&
+          !isOsuNewlineAffecting(oldNode.green.childAt(cOldTo - 1))))
+    ) {
       const cand = idMap.get(rightChild.id)
       if (cand && cand.parentElement === bodyEl) {
         rightDom = cand
@@ -1586,6 +1673,178 @@ function patchHierarchicalContainer(
             idMap.set(newChild.id, liveLine)
           }
           patchedDirectly = true
+        }
+      }
+    }
+  }
+
+  // 3c. Single-changed-inline-element fast path inside `<span class="bb-line">`:
+  //     When a long line (e.g. 18+ links inside `[centre]`) has structural edits
+  //     strictly inside ONE inline element child (`oldSlice[k] !== newSlice[k]`),
+  //     render & morph ONLY that 1 element instead of re-rendering and morphing
+  //     every untouched sibling on the line.
+  if (
+    !patchedDirectly &&
+    delta === 0 &&
+    cNewTo > cFrom + 1 &&
+    oldSpanNodes.length === 1 &&
+    oldSpanNodes[0].nodeType === 1
+  ) {
+    const liveLine = oldSpanNodes[0] as Element
+    if (liveLine.localName === 'span' && liveLine.classList.contains('bb-line')) {
+      const oldSlice = oldNode.sliceChildren(cFrom, cOldToFinal)
+      const newSlice = node.sliceChildren(cFrom, cNewTo)
+      if (
+        oldSlice.length === newSlice.length &&
+        liveLine.childNodes.length === newSlice.length &&
+        !newSlice.some(c => breaksLine(c.kind)) &&
+        liveLine.getAttribute('data-node-id') === `${LINE_ID_PREFIX}${oldSlice[0].id}`
+      ) {
+        let diffIdx = -1
+        let singleDiff = true
+        for (let k = 0; k < newSlice.length; k++) {
+          if (oldSlice[k] === newSlice[k]) continue
+          if (diffIdx !== -1) { singleDiff = false; break }
+          diffIdx = k
+        }
+        if (
+          singleDiff &&
+          diffIdx !== -1 &&
+          oldSlice[diffIdx].kind !== 'text' &&
+          newSlice[diffIdx].kind !== 'text' &&
+          oldSlice[diffIdx].kind !== 'paragraph' &&
+          newSlice[diffIdx].kind !== 'paragraph'
+        ) {
+          // Under osu!, ensure no sibling text leaf on this line could participate in a spanning autolink.
+          let osuSafe = true
+          if (isOsu) {
+            for (let k = 0; k < newSlice.length; k++) {
+              const oc = oldSlice[k]
+              const nc = newSlice[k]
+              if ((oc.kind === 'text' && OSU_DIRECT_LEAF_UNSAFE.test(oc.text)) ||
+                (nc.kind === 'text' && OSU_DIRECT_LEAF_UNSAFE.test(nc.text))) {
+                osuSafe = false
+                break
+              }
+            }
+          }
+          let oldCur = oldSlice[diffIdx]
+          let newCur = newSlice[diffIdx]
+          let liveCur: Node = liveLine.childNodes[diffIdx]
+          if (
+            osuSafe &&
+            liveCur &&
+            liveCur.nodeType === 1 &&
+            (liveCur as Element).getAttribute('data-node-id') === oldCur.id
+          ) {
+            // Descend through single-changed inline wrapper ancestors (e.g.
+            // `[size=120]` → `[url=...]` → `[color=...]`), including wrappers
+            // whose children are grouped into `<span class="bb-line">` spans,
+            // so we render & morph ONLY the innermost changed subtree (~120 B).
+            const ancestorRekeys: Array<{ el: Element; oldId: string; newId: string }> = []
+            while (
+              oldCur.kind === newCur.kind &&
+              SAFE_LEAF_PATCH_ANCESTORS.has(oldCur.kind) &&
+              (oldCur.kind !== 'url' || oldCur.text.startsWith('=')) &&
+              oldCur.text === newCur.text &&
+              oldCur.green.leadingWidth === newCur.green.leadingWidth &&
+              oldCur.green.trailingWidth === newCur.green.trailingWidth &&
+              oldCur.childCount >= 1 &&
+              oldCur.childCount === newCur.childCount
+            ) {
+              let innerDiff = -1
+              let innerSingle = true
+              let innerOsuSafe = true
+              for (let m = 0; m < newCur.childCount; m++) {
+                const oc = oldCur.childAt(m)!
+                const nc = newCur.childAt(m)!
+                if (isOsu && ((oc.kind === 'text' && OSU_DIRECT_LEAF_UNSAFE.test(oc.text)) ||
+                  (nc.kind === 'text' && OSU_DIRECT_LEAF_UNSAFE.test(nc.text)))) {
+                  innerOsuSafe = false
+                  break
+                }
+                if (oc === nc) continue
+                if (innerDiff !== -1) { innerSingle = false; break }
+                innerDiff = m
+              }
+              if (!innerOsuSafe || !innerSingle || innerDiff === -1) break
+              const nextOld = oldCur.childAt(innerDiff)!
+              const nextNew = newCur.childAt(innerDiff)!
+              if (nextOld.kind === 'text' || nextNew.kind === 'text') break
+
+              let nextLive: Node | null = null
+              let wrappingLine: Element | null = null
+              if (liveCur.childNodes.length === newCur.childCount) {
+                const cand = liveCur.childNodes[innerDiff]
+                if (cand && cand.nodeType === 1 && (cand as Element).getAttribute('data-node-id') === nextOld.id) {
+                  nextLive = cand
+                }
+              } else if (liveCur.childNodes.length <= 32) {
+                // Wrapper grouped its lines into `<span class="bb-line">` spans; scan its few lines.
+                for (let li = 0; li < liveCur.childNodes.length; li++) {
+                  const ln = liveCur.childNodes[li]
+                  if (ln.nodeType !== 1) continue
+                  const lnEl = ln as Element
+                  if (lnEl.localName === 'span' && lnEl.classList.contains('bb-line')) {
+                    for (let ci = 0; ci < lnEl.childNodes.length; ci++) {
+                      const ch = lnEl.childNodes[ci]
+                      if (ch.nodeType === 1 && (ch as Element).getAttribute('data-node-id') === nextOld.id) {
+                        nextLive = ch
+                        if (ci === 0 && lnEl.getAttribute('data-node-id') === `${LINE_ID_PREFIX}${nextOld.id}`) {
+                          wrappingLine = lnEl
+                        }
+                        break
+                      }
+                    }
+                    if (nextLive) break
+                  } else if (lnEl.getAttribute('data-node-id') === nextOld.id) {
+                    nextLive = lnEl
+                    break
+                  }
+                }
+              }
+              if (!nextLive) break
+
+              if (oldCur.id !== newCur.id) {
+                ancestorRekeys.push({ el: liveCur as Element, oldId: oldCur.id, newId: newCur.id })
+              }
+              if (wrappingLine && nextOld.id !== nextNew.id) {
+                ancestorRekeys.push({
+                  el: wrappingLine,
+                  oldId: `${LINE_ID_PREFIX}${nextOld.id}`,
+                  newId: `${LINE_ID_PREFIX}${nextNew.id}`,
+                })
+              }
+              oldCur = nextOld
+              newCur = nextNew
+              liveCur = nextLive
+            }
+
+            const childHtml = renderer.render(newCur)
+            const template = bodyEl.ownerDocument.createElement('template')
+            template.innerHTML = childHtml
+            if (template.content.childNodes.length === 1 && template.content.firstChild!.nodeType === 1) {
+              const freshChild = template.content.firstChild as Element
+              if ((liveCur as Element).tagName === freshChild.tagName) {
+                morphTemplateElement(liveCur as Element, freshChild)
+              } else {
+                liveCur.parentNode!.replaceChild(freshChild, liveCur)
+              }
+              for (let r = 0; r < ancestorRekeys.length; r++) {
+                ancestorRekeys[r].el.setAttribute('data-node-id', ancestorRekeys[r].newId)
+              }
+              if (diffIdx === 0) {
+                const prevLineId = `${LINE_ID_PREFIX}${oldSlice[0].id}`
+                const nextLineId = `${LINE_ID_PREFIX}${newSlice[0].id}`
+                if (prevLineId !== nextLineId) {
+                  idMap.delete(prevLineId)
+                  liveLine.setAttribute('data-node-id', nextLineId)
+                  idMap.set(nextLineId, liveLine)
+                }
+              }
+              patchedDirectly = true
+            }
+          }
         }
       }
     }
@@ -2892,8 +3151,19 @@ export function patchBlocksInto(
   rootNode: RedNode | null,
   options: PatchBlocksOptions = {},
 ): PatchBlocksStats {
-  const renderer = options.renderer ?? defaultRenderer
   const cache = getCache(container)
+  const stats = patchBlocksIntoCore(container, rootNode, options, cache)
+  cache.renderedRedRoot = rootNode
+  return stats
+}
+
+function patchBlocksIntoCore(
+  container: HTMLElement,
+  rootNode: RedNode | null,
+  options: PatchBlocksOptions,
+  cache: PatchCache,
+): PatchBlocksStats {
+  const renderer = options.renderer ?? defaultRenderer
 
   if (!rootNode) {
     container.innerHTML = ''
@@ -2906,6 +3176,7 @@ export function patchBlocksInto(
     cache.runTree = null
     cache.legacySynced = true
     cache.renderedRoot = null
+    cache.renderedRedRoot = null
     cache.renderedWindow = undefined
     cache.renderer = null
     cache.plainRenderer = null
@@ -2947,10 +3218,11 @@ export function patchBlocksInto(
     if (mounted && painted && cache.renderer === renderer && cache.idMode === HTMLRenderer.idMode && cache.renderedRoot) {
       const plain = isPlainDocument(rootNode.green)
       const literal = sameWindow && hasOnlyLiteralEditsSince(rootNode.green, cache.renderedRoot, mounted)
+      const margin = plain ? 0 : renderer.isOsuDialect() ? 2 : 1
       const shifted = literal
         ? mounted
-        : rebaseBlockWindow(rootNode.green, cache.renderedRoot, painted, plain ? 0 : 1)
-      if (shifted?.from === mounted.from && shifted.to === mounted.to && (literal || plain || !renderer.isOsuDialect())) {
+        : rebaseBlockWindow(rootNode.green, cache.renderedRoot, painted, margin)
+      if (shifted?.from === mounted.from && shifted.to === mounted.to) {
         cache.renderedRoot = rootNode.green
         cache.renderedWindow = mounted
         bpTrace({ why: literal ? 'offscreen-literal-edits' : 'offscreen-block-splices' })
@@ -3026,6 +3298,45 @@ export function patchBlocksInto(
     }
     bpTrace({ why: 'windowed-declinado' })
   } else {
+    // Wide SumTree fast path without a `TextChangeRange` (undo/redo, collab
+    // sync, programmatic edits): diff the persistent B-trees in O(log₆₄ B)
+    // and splice only the changed blocks via `RunSumTree`, avoiding an O(B)
+    // `rootNode.children` flatten and full keyed reconcile.
+    if (
+      !hasSingleTextAnchor(cache) &&
+      cache.runTree !== null &&
+      cache.renderedRedRoot !== null &&
+      cache.renderedRedRoot.redTree !== null &&
+      rootNode.redTree !== null &&
+      cache.renderer === renderer &&
+      cache.idMode === HTMLRenderer.idMode &&
+      getBlockWindow(rootNode) === undefined &&
+      cache.renderedWindow === undefined
+    ) {
+      const diff = diffRedSumTrees(cache.renderedRedRoot.redTree, rootNode.redTree)
+      if (diff === null) {
+        cache.renderedRoot = rootNode.green
+        bpTrace({ why: 'sumtree-noop' })
+        return { mode: 'blocks', total: rootNode.childCount, patched: 0, windowed: true }
+      }
+      const span = Math.max(diff.prevHi - diff.lo, diff.nextHi - diff.lo)
+      if (span <= 64 && (diff.lo > 0 || diff.nextHi < rootNode.childCount)) {
+        try {
+          const local = patchRichBlockSplice(container, rootNode, renderer, cache, {
+            from: diff.lo,
+            oldTo: diff.prevHi,
+            newTo: diff.nextHi,
+          })
+          if (local !== null) {
+            bpTrace({ why: 'sumtree-diff-splice' })
+            return local
+          }
+        } catch (err) {
+          if (!(err instanceof ReshapedRunError)) options.onError?.(err)
+          return fullRebuild(container, rootNode, renderer, cache)
+        }
+      }
+    }
     if (hasSingleTextAnchor(cache)) {
       return fullRebuild(container, rootNode, renderer, cache)
     }

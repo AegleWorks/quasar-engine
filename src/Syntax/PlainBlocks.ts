@@ -122,3 +122,30 @@ function literalFlowTree(tree: GreenSumNode): boolean {
 export function hasLiteralFlow(node: GreenNode): boolean {
   return node.sumTree ? literalFlowTree(node.sumTree) : node.children.every(literalFlowChild)
 }
+
+const boxLinePages = new WeakMap<GreenSumNode, boolean>()
+const independentInline = new Set(['bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size', 'font', 'spoiler'])
+
+function isIndependentInline(node: GreenNode): boolean {
+  if (node.kind === 'text') return !/[\r\n]/.test(node.text)
+  return independentInline.has(node.kind) && node.leadingWidth > 0 && node.trailingWidth > 0 &&
+    node.children.every(isIndependentInline)
+}
+
+function isBoxLineChild(node: GreenNode): boolean {
+  return node.kind === 'spacing' || node.kind === 'empty_line' || isIndependentInline(node)
+}
+
+function boxLineTree(tree: GreenSumNode): boolean {
+  const cached = boxLinePages.get(tree)
+  if (cached !== undefined) return cached
+  const supported = 'items' in tree ? tree.items.every(isBoxLineChild) : tree.children.every(boxLineTree)
+  boxLinePages.set(tree, supported)
+  return supported
+}
+
+/** Prove that a box body can be split at its own line breaks. */
+export function hasWindowedBoxLines(node: GreenNode): boolean {
+  return (node.kind === 'box' || node.kind === 'boxw' || node.kind === 'spoilerbox') &&
+    (node.sumTree ? boxLineTree(node.sumTree) : node.children.every(isBoxLineChild))
+}

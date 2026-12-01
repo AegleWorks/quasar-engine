@@ -605,6 +605,19 @@ export class DocumentModel {
     this.applyExactChange(change, origin, resultingSource)
   }
 
+  /** Check the existing literal splice path without mutating the syntax tree. */
+  canApplySmallLiteralEdit(change: TextChange, resultingSource: SourceReader): boolean {
+    const reader = this.sourceValue
+    if (!this._options.incremental || !this._redRoot || this._greenRoot?.width !== reader.length ||
+      !Number.isInteger(change.start) || !Number.isInteger(change.end) ||
+      change.start < 0 || change.end < change.start || change.end > reader.length ||
+      change.end - change.start > 256 || change.text.length > 256 ||
+      reader.length - (change.end - change.start) + change.text.length !== resultingSource.length) return false
+    return this.incrementalParser.canReparseSmallLiteralEdit(
+      this._redRoot, change, reader.slice(change.start, change.end), resultingSource.length,
+    )
+  }
+
   /** Restore a previously parsed adjacent revision after verifying the exact source. */
   replayKnownChange(change: TextChange, source: string, origin = 'local'): boolean {
     const replay = this.replay

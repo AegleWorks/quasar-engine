@@ -78,9 +78,25 @@ export function hasLines(kind: string): boolean {
  * note, the box, the text, the next boxes. Holding a block, it is laid out as
  * a container, and a caret in it belongs to a line like in any box.
  */
+const bearsLinesCache = new WeakMap<object, boolean>()
+
 export function bearsLines(node: RedNode): boolean {
   if (LINE_CONTAINERS.has(node.kind)) return true
   if (isBlockKind(node.kind as NodeKind) || node.kind === 'document' || node.kind === 'paragraph') return false
+  if (node.green) {
+    const cached = bearsLinesCache.get(node.green)
+    if (cached !== undefined) return cached
+    const count = node.childCount
+    let found = false
+    for (let i = 0; i < count; i++) {
+      if (isBlockKind(node.green.childAt(i)!.kind as NodeKind)) {
+        found = true
+        break
+      }
+    }
+    bearsLinesCache.set(node.green, found)
+    return found
+  }
   const children = node.children
   for (let i = 0; i < children.length; i++) {
     if (isBlockKind(children[i].kind as NodeKind)) return true

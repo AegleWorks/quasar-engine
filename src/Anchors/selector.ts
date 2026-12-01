@@ -11,6 +11,7 @@
  */
 
 import type { Anchor, AnchorSet, Stickiness } from './AnchorSet'
+import type { SourceReader } from '../Source/EditedText'
 
 export interface AnchorSelector {
   readonly id: string
@@ -25,7 +26,7 @@ export interface AnchorSelector {
 /** Characters of context kept on each side. */
 export const SELECTOR_CONTEXT = 32
 
-export function toSelector(anchor: Anchor, text: string, context = SELECTOR_CONTEXT): AnchorSelector {
+export function toSelector(anchor: Anchor, text: SourceReader, context = SELECTOR_CONTEXT): AnchorSelector {
   return {
     id: anchor.id,
     start: anchor.start,

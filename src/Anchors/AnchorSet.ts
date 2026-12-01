@@ -9,6 +9,7 @@
  */
 
 import { commonPrefixSuffix } from '../Utils/textDiff'
+import { EditedText, type SourceReader } from '../Source/EditedText'
 
 /** One edit: `text` replaces the OLD text's `[start, end)`. */
 export interface TextEdit {
@@ -138,15 +139,19 @@ export interface AddAnchorOptions {
  * values: a moved anchor is a new object, an unmoved one keeps its identity.
  */
 export class AnchorSet {
-  private _text: string
+  private _text: SourceReader
   private readonly anchors = new Map<string, Anchor>()
 
-  constructor(text: string) {
+  constructor(text: SourceReader) {
     this._text = text
   }
 
   /** The text the anchors currently refer to. */
   get text(): string {
+    return this._text.toString()
+  }
+
+  get sourceReader(): SourceReader {
     return this._text
   }
 
@@ -183,14 +188,16 @@ export class AnchorSet {
   }
 
   /** One edit, in the coordinates of the current text. */
-  applyChange(edit: TextEdit, resultingText?: string): void {
+  applyChange(edit: TextEdit, resultingText?: SourceReader): void {
     if (!(0 <= edit.start && edit.start <= edit.end && edit.end <= this._text.length)) {
       throw new RangeError(`edit [${edit.start}, ${edit.end}) is outside the text (length ${this._text.length})`)
     }
     const expectedLen = this._text.length - (edit.end - edit.start) + edit.text.length
     this._text = resultingText !== undefined && resultingText.length === expectedLen
       ? resultingText
-      : this._text.slice(0, edit.start) + edit.text + this._text.slice(edit.end)
+      : typeof this._text === 'string' && this._text.length < 4096
+        ? this._text.slice(0, edit.start) + edit.text + this._text.slice(edit.end)
+        : EditedText.replace(this._text, edit.start, edit.end, edit.text)
     if (this.anchors.size > 0) this.mapAll(edit)
   }
 
@@ -198,13 +205,13 @@ export class AnchorSet {
    * The text as it is now, whatever happened to it. Found as one edit by
    * {@link diffText}; see the plan's *Known limit* for what that cannot tell.
    */
-  updateText(text: string): void {
+  updateText(text: SourceReader): void {
     if (text === this._text) return
     if (this.anchors.size === 0) {
       this._text = text
       return
     }
-    const edit = diffText(this._text, text)
+    const edit = diffText(this._text.toString(), text.toString())
     this._text = text
     if (edit) this.mapAll(edit)
   }

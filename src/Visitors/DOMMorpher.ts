@@ -12,7 +12,7 @@
  */
 
 export function morphHTML(container: HTMLElement, newHTML: string): void {
-  if (container.childNodes.length === 0) {
+  if (container.firstChild === null) {
     container.innerHTML = newHTML
     return
   }
@@ -21,6 +21,78 @@ export function morphHTML(container: HTMLElement, newHTML: string): void {
   template.innerHTML = newHTML
 
   morphNodes(container, template.content, true)
+}
+
+/**
+ * Reconcile ONLY the DOM span strictly between `startAfter` (exclusive; null =
+ * start of `container`) and `endBefore` (exclusive; null = end of `container`)
+ * against the nodes in `fragment`.
+ *
+ * Complexity is O(|span| + |fragment|): nodes outside the span are never read,
+ * iterated, or mutated, preserving their DOM identity and interactive runtime
+ * state (`<details open>`, `.open`, media playback, selections).
+ */
+export function morphWindowSpan(
+  container: HTMLElement,
+  startAfter: Node | null,
+  endBefore: Node | null,
+  fragment: DocumentFragment,
+): void {
+  // Collect only the existing nodes inside (startAfter, endBefore)
+  const oldSpan: Node[] = []
+  let cur: Node | null = startAfter ? startAfter.nextSibling : container.firstChild
+  while (cur !== null && cur !== endBefore) {
+    oldSpan.push(cur)
+    cur = cur.nextSibling
+  }
+
+  const fragNodes = fragment.childNodes
+  const newSpan: Node[] = new Array(fragNodes.length)
+  for (let i = 0; i < fragNodes.length; i++) newSpan[i] = fragNodes[i]
+
+  // Trim identical prefix and suffix inside the window
+  const limit = Math.min(oldSpan.length, newSpan.length)
+  let lo = 0
+  while (lo < limit && oldSpan[lo].isEqualNode(newSpan[lo])) lo++
+
+  let oldHi = oldSpan.length - 1
+  let newHi = newSpan.length - 1
+  while (oldHi >= lo && newHi >= lo && oldSpan[oldHi].isEqualNode(newSpan[newHi])) {
+    oldHi--
+    newHi--
+  }
+
+  if (lo > oldHi && lo > newHi) return
+
+  const suffixAnchor: Node | null = oldHi + 1 < oldSpan.length ? oldSpan[oldHi + 1] : endBefore
+  const oldLen = oldHi - lo + 1
+  const newLen = newHi - lo + 1
+  const maxLen = Math.max(oldLen, newLen)
+
+  for (let i = 0; i < maxLen; i++) {
+    const oldNode = i < oldLen ? oldSpan[lo + i] : undefined
+    const newNode = i < newLen ? newSpan[lo + i] : undefined
+
+    if (!oldNode && newNode) {
+      container.insertBefore(newNode, suffixAnchor)
+    } else if (oldNode && !newNode) {
+      container.removeChild(oldNode)
+    } else if (oldNode && newNode) {
+      if (oldNode.nodeType === 3 && newNode.nodeType === 3) {
+        if (oldNode.nodeValue !== newNode.nodeValue) {
+          oldNode.nodeValue = newNode.nodeValue
+        }
+      } else if (
+        oldNode.nodeType === 1 &&
+        newNode.nodeType === 1 &&
+        (oldNode as Element).tagName === (newNode as Element).tagName
+      ) {
+        reconcileElement(oldNode as Element, newNode as Element, true)
+      } else {
+        container.replaceChild(newNode, oldNode)
+      }
+    }
+  }
 }
 
 /**

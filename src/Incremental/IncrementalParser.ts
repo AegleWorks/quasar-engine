@@ -290,12 +290,12 @@ function spliceLiteralLines(
  * Skips the lexer, parser, and cold `BracketDepthIndex` build completely while
  * preserving exact GreenNode/RedNode identity and frame checkpoints along the spine.
  */
-function spliceNestedLiteralLeaf(
+function findNestedLiteralEdit(
   root: GreenNode,
   change: TextChange,
   removedText: string,
-  delta: number,
-): { green: GreenNode; blockSplice: BlockSplice; window: SourceSpan; parseMs: number } | null {
+  maxLeafWidth = Infinity,
+) {
   if (change.text.length > 256 || removedText.length > 256) return null
   if (LITERAL_BOUNDARY.test(change.text) || LITERAL_BOUNDARY.test(removedText)) return null
   if (root.childCount === 0 || isDeferredFrameSpine(root)) return null
@@ -342,7 +342,7 @@ function spliceNestedLiteralLeaf(
 
   if (spine.length < 2) return null
   if (node.kind !== 'text' || node.leadingWidth !== 0 || node.trailingWidth !== 0) return null
-  if (node.text.length !== node.width) return null
+  if (node.width > maxLeafWidth || node.text.length !== node.width) return null
   if (node.text.includes('[') || node.text.includes(']')) return null
 
   const relStart = change.start - nodeStart
@@ -354,19 +354,33 @@ function spliceNestedLiteralLeaf(
   const parentStep = spine[spine.length - 1]
   if (relStart === 0 && parentStep.index > 0) {
     const prev = parentStep.node.childAt(parentStep.index - 1)
-    if (prev && (prev.kind === 'discarded_tag' || (prev.kind === 'text' && (prev.text.includes('[') || prev.text.includes(']'))))) {
+    if (prev && (prev.kind === 'discarded_tag' || (prev.kind === 'text' &&
+      (prev.width > maxLeafWidth || prev.text.includes('[') || prev.text.includes(']'))))) {
       return null
     }
   }
   if (relEnd === node.text.length && parentStep.index + 1 < parentStep.node.childCount) {
     const next = parentStep.node.childAt(parentStep.index + 1)
-    if (next && (next.kind === 'discarded_tag' || (next.kind === 'text' && (next.text.includes('[') || next.text.includes(']'))))) {
+    if (next && (next.kind === 'discarded_tag' || (next.kind === 'text' &&
+      (next.width > maxLeafWidth || next.text.includes('[') || next.text.includes(']'))))) {
       return null
     }
   }
 
+  if (node.width - (relEnd - relStart) + change.text.length === 0) return null
+  return { node, spine, path, nodeStart, relStart, relEnd }
+}
+
+function spliceNestedLiteralLeaf(
+  root: GreenNode,
+  change: TextChange,
+  removedText: string,
+  delta: number,
+): { green: GreenNode; blockSplice: BlockSplice; window: SourceSpan; parseMs: number } | null {
+  const edit = findNestedLiteralEdit(root, change, removedText)
+  if (!edit) return null
+  const { node, spine, path, nodeStart, relStart, relEnd } = edit
   const newText = node.text.slice(0, relStart) + change.text + node.text.slice(relEnd)
-  if (newText.length === 0) return null
 
   const replacement = new GreenNode('text', newText, undefined, 0, 0, newText.length)
   const green = spliceGreen(spine, replacement, (old, next, index) => {
@@ -1539,6 +1553,14 @@ export class IncrementalParser {
   /** Whether all cold incremental indexes are already synchronized with `root`. */
   isBracketIndexWarm(root: GreenNode | null): boolean {
     return root !== null && this.bracketsRoot === root && this.pendingRoot === root && !this.deferredCheckpoints.has(root)
+  }
+
+  /** A small in-leaf edit can publish before the next animation frame. */
+  canReparseSmallLiteralEdit(root: RedNode, change: TextChange, removed: string, newLength: number): boolean {
+    const green = root.green
+    return newLength >= this.minSourceLength && isParsedRoot(root) &&
+      !this.deferredCheckpoints.has(green) && !isBracketParagraph(green) &&
+      findNestedLiteralEdit(green, change, removed, 4096) !== null
   }
 
   /**

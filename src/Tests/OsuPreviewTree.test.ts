@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import type { BBCodeDialect } from '../BBCode/BBCodeToGreenNode'
 import { OsuPreviewTree } from '../Osu/OsuPreviewTree'
+import { EditedText } from '../Source/EditedText'
 import { patchBlocksInto } from '../Visitors/BlockPatcher'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import type { RedNode } from '../Syntax/RedNode'
@@ -264,4 +265,129 @@ describe('OsuPreviewTree @ 547 KB — every rebuild after a local edit is window
     full.innerHTML = renderer.render(tree.root!)
     expect(canonical(container)).toBe(canonical(full))
   })
+})
+
+describe('OsuPreviewTree — hyper-speed paged pairing, nested leaf, and DOM parity', () => {
+  it('patches prose inside attributed [url=...] in place via nested-text-leaf while rejecting bare [url]', () => {
+    const renderer = new HTMLRenderer({ dialect: 'osu', theme: 'osu', lineHandles: true, textLeafIds: true })
+    const lines = Array.from({ length: 40 }, (_, i) =>
+      i === 20
+        ? '[size=120][url=https://twitch.tv/user][color=#D4C5FF]Twitch[/color][/url][/size] | [url=https://osu.ppy.sh]osu![/url]'
+        : `line ${i} [b]bold ${i}[/b]`,
+    )
+    const initial = `[centre]\n${lines.join('\n')}\n[/centre]\n\n[url]https://example.com[/url]`
+    const tree = new OsuPreviewTree({ dialect: 'osu' })
+    const container = document.createElement('div')
+    patchBlocksInto(container, tree.update(initial), { renderer, minWindowedBlocks: 0 })
+
+    // Locate the live DOM <a> and Text node for "Twitch" before editing.
+    const twitchAnchorBefore = container.querySelector('a[href="https://twitch.tv/user"]')!
+    expect(twitchAnchorBefore).toBeTruthy()
+    const twitchSpanBefore = twitchAnchorBefore.querySelector('[data-bb-leaf]')!
+    const twitchTextBefore = twitchSpanBefore.firstChild!
+
+    let reader: EditedText = EditedText.from(initial)
+    let pos = initial.indexOf('Twitch') + 3
+    for (const ch of 'XYZ') {
+      const next = EditedText.replace(reader, pos, pos, ch) as EditedText
+      const root = tree.applyChange({ start: pos, end: pos, text: ch }, next)
+      if (process.env.QUASAR_VALIDATE_TREES !== '1') {
+        expect(next.isMaterialized).toBe(false)
+      }
+      patchBlocksInto(container, root, { renderer, minWindowedBlocks: 0 })
+      reader = next
+      pos++
+    }
+
+    // Same live DOM anchor, leaf span, and Text node updated via replaceData.
+    expect(container.querySelector('a[href="https://twitch.tv/user"]')).toBe(twitchAnchorBefore)
+    expect(twitchAnchorBefore.querySelector('[data-bb-leaf]')).toBe(twitchSpanBefore)
+    expect(twitchSpanBefore.firstChild).toBe(twitchTextBefore)
+    expect(twitchTextBefore.textContent).toBe('TwiXYZtch')
+
+    const afterProse = reader.toString()
+    expect(dump(tree.root!)).toBe(dump(fullOsuRoot(afterProse, 'osu')))
+    const full1 = document.createElement('div')
+    full1.innerHTML = renderer.render(tree.root!)
+    expect(canonical(container)).toBe(canonical(full1))
+
+    // Bare [url]https://example.com[/url]: breaking its URL body must demote to literal text.
+    const urlStart = afterProse.indexOf('https://example.com')
+    const broken = afterProse.slice(0, urlStart) + 'not-a-url' + afterProse.slice(urlStart + 'https://example.com'.length)
+    const root2 = tree.update(broken)
+    expect(dump(root2)).toBe(dump(fullOsuRoot(broken, 'osu')))
+    patchBlocksInto(container, root2, { renderer, minWindowedBlocks: 0 })
+    const full2 = document.createElement('div')
+    full2.innerHTML = renderer.render(root2)
+    expect(canonical(container)).toBe(canonical(full2))
+  })
+
+  it('keeps OsuTokenStore synced across prose, structural tags, Enter, mid-tag bare [, and global [/box] re-pair without materializing EditedText', () => {
+    const renderer = new HTMLRenderer({ dialect: 'osu', theme: 'osu', lineHandles: true, textLeafIds: true })
+    // > 250 blocks (~3,000 tokens across multiple OsuTokenPages)
+    const blocks = Array.from({ length: 260 }, (_, i) => {
+      if (i === 130) {
+        return `[box=Panel ${i}]\n${Array.from({ length: 36 }, (__, l) => `row ${l} [b]item[/b] [color=#61afef]ok[/color]`).join('\n')}\n[/box]`
+      }
+      if (i % 4 === 0) return `[quote=Author${i}]text [b]bold ${i}[/b] [color=#ff66ab]hi[/color][/quote]`
+      if (i % 4 === 1) return `[url=https://example.com/${i}]link ${i}[/url] and [c]code ${i}[/c]`
+      return `paragraph ${i} with [i]italic ${i}[/i] and [u]under ${i}[/u]`
+    })
+    const initial = blocks.join('\n\n')
+    const tree = new OsuPreviewTree({ dialect: 'osu' })
+    const container = document.createElement('div')
+    patchBlocksInto(container, tree.update(initial), { renderer, minWindowedBlocks: 0 })
+
+    let text = initial
+    let reader = EditedText.from(initial)
+    let pos = initial.indexOf('row 18 [b]item') + 'row 18 [b]it'.length
+
+    const applyAndAssert = (start: number, end: number, insert: string, expectUnmaterialized: boolean, label: string) => {
+      text = text.slice(0, start) + insert + text.slice(end)
+      const next = EditedText.replace(reader, start, end, insert) as EditedText
+      const root = tree.applyChange({ start, end, text: insert }, next)
+      if (expectUnmaterialized && process.env.QUASAR_VALIDATE_TREES !== '1') {
+        expect(next.isMaterialized, `${label}: should not materialize EditedText`).toBe(false)
+      }
+      expect(dump(root), label).toBe(dump(fullOsuRoot(text, 'osu')))
+      expect(checkRedTree(root, { source: text, limit: 3 }), label).toEqual([])
+      patchBlocksInto(container, root, { renderer, minWindowedBlocks: 0 })
+      const full = document.createElement('div')
+      full.innerHTML = renderer.render(root)
+      expect(canonical(container), `${label}: DOM parity`).toBe(canonical(full))
+      reader = next
+    }
+
+    // 1. Prose burst inside nested osu [box] -> [b]
+    for (const ch of 'abc') {
+      applyAndAssert(pos, pos, ch, true, `prose '${ch}'`)
+      pos++
+    }
+
+    // 2. Character-by-character mid-tag typing of `[i]hi[/i]` (includes bare `[`, `[i`, `[/i`)
+    for (const ch of '[i]hi[/i]') {
+      applyAndAssert(pos, pos, ch, true, `mid-tag '${ch}'`)
+      pos++
+    }
+
+    // 3. Structural `[b]dup[/b]` (same tag as 100+ existing `[b]` pairs across pages)
+    applyAndAssert(pos, pos, '[b]dup[/b]', true, 'same-family [b]')
+    pos += '[b]dup[/b]'.length
+
+    // 4. Enter inside `[box]` next to inline text + osu newline-swallowing block insertion
+    const row19End = text.indexOf('row 19 [b]item[/b] [color=#61afef]ok[/color]') + 'row 19 '.length
+    applyAndAssert(row19End, row19End, '\n', true, 'enter inside box')
+
+    // 5. Non-dotall `[c]` broken by newline (must demote `[c]`/`[/c]` to literal text)
+    const cPos = text.indexOf('[c]code 1[/c]') + '[c]co'.length
+    applyAndAssert(cPos, cPos, '\n', true, 'newline inside non-dotall [c]')
+
+    // 6. Global fallback (`[/box]` orphan at EOF) must preserve RedSumTree & green ref sync
+    //    so the VERY NEXT edit still adopts > 200 blocks!
+    applyAndAssert(text.length, text.length, '\n\n[/box]', false, 'global orphan [/box]')
+    expect(tree.root!.redTree).not.toBeNull()
+    const nextProsePos = text.indexOf('paragraph 2 with ') + 'paragraph 2 with '.length
+    applyAndAssert(nextProsePos, nextProsePos, 'Z', true, 'post-global-fallback edit')
+    expect(tree.lastStats!.adopted).toBeGreaterThan(200)
+  }, 60_000)
 })

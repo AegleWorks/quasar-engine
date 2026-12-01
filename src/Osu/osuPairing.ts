@@ -263,10 +263,11 @@
  */
 
 import type { BBCodeToken } from '../Lexer/BBCodeLexer'
+import type { SourceReader } from '../Source/EditedText'
 
 // ─── Per-tag sealing strategy ────────────────────────────────────────────
 
-interface LazyFamily {
+export interface LazyFamily {
   kind: 'lazy'
   /** Does `.` in osu!'s regex cross a newline? */
   dotall: boolean
@@ -365,7 +366,7 @@ function listOpenerValid(attrs: string): boolean {
 
 /** Exact osu! tag names this module knows about, keyed EXACTLY as osu!'s own
  *  regexes spell them — never a Quasar-only alias (see module doc). */
-const OSU_FAMILY: Readonly<Record<string, Family>> = {
+export const OSU_FAMILY: Readonly<Record<string, Family>> = {
   b: LAZY_MULTILINE,
   i: LAZY_MULTILINE,
   strike: LAZY_MULTILINE,
@@ -657,8 +658,8 @@ const OSU_FAMILY_ENTRIES = Object.entries(OSU_FAMILY)
  * `0 = text/non-osu`, `1 = newline`). Enables L1/L2-cache linear byte scans
  * in `applyOsuPairingIncremental` without pointer-chasing 45k token objects.
  */
-const TAG_CODE_NEWLINE = 1
-const TAG_TO_OPEN_CODE: Record<string, number> = Object.create(null)
+export const TAG_CODE_NEWLINE = 1
+export const TAG_TO_OPEN_CODE: Record<string, number> = Object.create(null)
 {
   let nextId = 1 // open codes start at 2, close codes at 3
   for (let i = 0; i < OSU_FAMILY_ENTRIES.length; i++) {
@@ -667,7 +668,7 @@ const TAG_TO_OPEN_CODE: Record<string, number> = Object.create(null)
   }
 }
 
-function encodeTokenTagCode(t: BBCodeToken): number {
+export function encodeTokenTagCode(t: BBCodeToken): number {
   if (t.kind === 'newline') return TAG_CODE_NEWLINE
   if (t.kind === 'open') return TAG_TO_OPEN_CODE[t.tag] ?? 0
   if (t.kind === 'close') {
@@ -788,7 +789,7 @@ function isHexDigit(c: number): boolean {
 }
 
 /** Inline validator for osu! `[color=...]` (`#rrggbb` or ASCII letters only), zero-alloc. */
-function isValidOsuColorAttr(source: string, start: number, end: number): boolean {
+export function isValidOsuColorAttr(source: SourceReader, start: number, end: number): boolean {
   const len = end - start
   if (len <= 0) return false
   if (source.charCodeAt(start) === 35 /* # */) {
@@ -806,7 +807,7 @@ function isValidOsuColorAttr(source: string, start: number, end: number): boolea
 }
 
 /** Inline validator for osu! `[size=...]` (ASCII digits only), zero-alloc. */
-function isValidOsuDigitsAttr(source: string, start: number, end: number): boolean {
+export function isValidOsuDigitsAttr(source: SourceReader, start: number, end: number): boolean {
   if (end <= start) return false
   for (let i = start; i < end; i++) {
     const c = source.charCodeAt(i)
@@ -944,16 +945,16 @@ export function applyOsuPairing(
 }
 
 /** Tags whose pairing is global/cross-family or produces parser side-tables; fall back to full pairing. */
-const INCREMENTAL_UNSAFE_TAGS: ReadonlySet<string> = new Set([
+export const INCREMENTAL_UNSAFE_TAGS: ReadonlySet<string> = new Set([
   'imagemap', 'code', 'box', 'boxw', 'spoilerbox', 'list', 'quote',
 ])
 
 /** Non-dotall lazy tags whose pairing depends on newline positions. */
-const NON_DOTALL_LAZY_TAGS: readonly string[] = [
-  'heading', 'audio', 'profile', 'email', 'url', 'youtube',
+export const NON_DOTALL_LAZY_TAGS: readonly string[] = [
+  'heading', 'audio', 'profile', 'email', 'url', 'youtube', 'c',
 ]
 
-const TITLE_UNIT_TAG_SET: ReadonlySet<string> = new Set(TITLE_UNIT_TAGS)
+export const TITLE_UNIT_TAG_SET: ReadonlySet<string> = new Set(TITLE_UNIT_TAGS)
 const EMPTY_INT32 = new Int32Array(0)
 const EMPTY_ALL_MAP: ReadonlyMap<string, readonly number[]> = new Map()
 

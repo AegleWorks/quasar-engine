@@ -30,6 +30,23 @@ export type { Token, TokenKind, Trivia, TriviaKind } from './Types/tokens'
 // ── Green/Red Tree ──
 export { GreenNode, greenNode, greenLeaf } from './Syntax/GreenNode'
 export { RedNode, NO_DIAGNOSTICS, NO_METADATA } from './Syntax/RedNode'
+export {
+  FlatSyntaxArena,
+  FlatNodeKind,
+  FLAT_KIND_NAME,
+  FLAT_BYTES_PER_NODE,
+  FLAT_FLAG_LEAF,
+  FLAT_FLAG_RAW,
+  FLAT_FLAG_AUTO_CLOSED,
+  FLAT_FLAG_HAS_ATTR,
+  FLAT_FLAG_BLOCK,
+  FLAT_FLAG_UNCLOSED,
+  parseFlatBBCode,
+  renderFlatHTML,
+  renderFlatBBCode,
+  type FlatParseOptions,
+} from './Syntax/FlatArena'
+export { diffRedSumTrees, type RedSumDiff } from './Syntax/ChildSumTree'
 
 // ── Source text and locations ──
 //
@@ -140,9 +157,17 @@ export {
   bbCodeLineStartHint, bbCodePayloadsNear, compileBBCodePages, compileLiteralBBCodePages, MIN_PAGED_SOURCE, offsetInBBCodePages, type BBCodePages,
 } from './BBCode/BBCodePages'
 export { blockBoundaryKind, closesBlockBoundary, compiledBlockBoundaries, type BlockBoundarySummary } from './BBCode/BlockBoundaries'
-export { hasLiteralAlignmentLines, hasWindowedLiteralLines, isParsedRoot } from './Syntax/PlainBlocks'
-export { findPreviewTextLeaf } from './Visitors/PreviewTextLeaves'
-export { morphHTML, morphElement } from './Visitors/DOMMorpher'
+export { hasLiteralAlignmentLines, hasWindowedLiteralLines, hasWindowedBoxLines, isParsedRoot } from './Syntax/PlainBlocks'
+export { findPreviewTextLeaf, findPreviewTextLeafIn } from './Visitors/PreviewTextLeaves'
+export { morphHTML, morphElement, morphWindowSpan } from './Visitors/DOMMorpher'
+export {
+  computeWindow,
+  morphRedRange,
+  clearWindowedMorphCache,
+  type WindowRange,
+  type MorphRedRangeOptions,
+  type MorphRedRangeResult,
+} from './Visitors/windowedMorph'
 export { patchBlocksInto, clearPatchCache, type PatchBlocksOptions, type PatchBlocksStats } from './Visitors/BlockPatcher'
 export { RunSumTree, type RunEntry, type RunEntryKind, type RunLookupHit } from './Visitors/RunSumTree'
 export {

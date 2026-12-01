@@ -549,11 +549,11 @@ export class HTMLRenderer extends Visitor<string> {
   private osuFlatListDepth = 0
 
   /** osu recorta los saltos pegados a la apertura y al cierre de box/notice. */
-  private static trimOsuEdges(html: string): string {
+  private static trimOsuEdges(html: string, trimStart = true, trimEnd = true): string {
     const n = html.length
     if (n === 0) return html
     const first = html.charCodeAt(0)
-    if (first === 10 || first === 13 || first === 9 || first === 32) {
+    if (trimStart && (first === 10 || first === 13 || first === 9 || first === 32)) {
       // El borde de entrada se buscaba con una expresión regular anclada; se
       // comprueba a mano. Son los mismos tres casos — espacios, un salto, o
       // el marcador de salto — sin recorrer el cuerpo entero del box para
@@ -572,14 +572,14 @@ export class HTMLRenderer extends Visitor<string> {
         else at = marker
       }
       if (at > 0) html = html.slice(at)
-    } else if (first === 60 /* < */ && startsWithAt(html, SWALLOWED_NEWLINE_HEAD, 0)) {
+    } else if (trimStart && first === 60 /* < */ && startsWithAt(html, SWALLOWED_NEWLINE_HEAD, 0)) {
       // Un `<` normal abre cualquier elemento; sólo el marcador de salto se
       // recorta. Comprobarlo antes de `swallowedNewlineEnd` evita pagar el
       // análisis del prefijo en cada box que empieza por HTML.
       const marker = HTMLRenderer.swallowedNewlineEnd(html, 0)
       if (marker !== -1) html = html.slice(marker)
     }
-    return HTMLRenderer.trimTrailingOsuEdge(html)
+    return trimEnd ? HTMLRenderer.trimTrailingOsuEdge(html) : html
   }
 
   /**
@@ -749,9 +749,19 @@ export class HTMLRenderer extends Visitor<string> {
   /** Whether a container with `lineHandles` can render a line-aligned slice of its children directly. */
   supportsHierarchicalContainerPatch(): boolean {
     return this.constructor === HTMLRenderer && this.render === HTMLRenderer.prototype.render &&
-      !this.isOsu() && !this.collapseBlankRuns &&
+      !this.collapseBlankRuns &&
       this.options.lineHandles === true &&
       (this.options.idMode ?? HTMLRenderer.idMode) !== 'none'
+  }
+
+  /** Whether a single nested text leaf can be updated directly via `Text.replaceData`. */
+  supportsNestedLeafPatch(): boolean {
+    return this.constructor === HTMLRenderer && this.render === HTMLRenderer.prototype.render &&
+      this.options.textLeafIds === true &&
+      !this.options.terminalLines &&
+      !this.collapseBlankRuns &&
+      !this.options.mentionResolver &&
+      !this.options.timestampResolver
   }
 
   /**
@@ -766,9 +776,36 @@ export class HTMLRenderer extends Visitor<string> {
     if (from > 0 && !breaksLine(parent.green.childAt(from - 1)!.kind)) return null
     if (to < count && !breaksLine(parent.green.childAt(to)!.kind)) return null
     if (count > 0 && parent.green.childAt(count - 1)?.kind === 'box_tail') return null
+    let initialLinkContext = ''
+    if (this.isOsu()) {
+      // Under osu!, edge trimming (`trimOsuEdges`) only affects the leading and
+      // trailing edges of the container body; require strictly interior slices
+      // and bail out on title-crossed boxes so the rendered slice is exact.
+      if (from <= 0 || to >= count) return null
+      if (parent.green.childAt(0)?.kind === 'title_div') return null
+      for (let a: RedNode | null = parent; a !== null; a = a.parent) {
+        if ((a.kind === 'box' || a.kind === 'boxw' || a.kind === 'spoilerbox') &&
+          typeof a.metadata?.rawTitle === 'string' && a.metadata.rawTitle.includes('[')) {
+          return null
+        }
+      }
+      initialLinkContext = HTMLRenderer.OSU_LINK_NEWLINE_KINDS.has(parent.green.childAt(from - 1)!.kind) ? '\n' : ''
+    }
     this.beginRender(parent)
     const slice = parent.sliceChildren(from, to)
-    return this.renderLines(parent, slice)
+    return this.renderLines(parent, slice, initialLinkContext)
+  }
+
+  /** Render a proven line-aligned box window, with the scroll gaps inside its drawer. */
+  renderWindowedBox(box: RedNode, from: number, to: number, gapTop: number, gapBottom: number): string {
+    this.beginRender(box)
+    const linkContext = this.isOsu() && from > 0 ? '\n' : ''
+    let body = this.renderLines(box, box.sliceChildren(from, to), linkContext)
+    if (this.isOsu()) body = HTMLRenderer.trimOsuEdges(body, from === 0, to === box.childCount)
+    const gap = (side: 'top' | 'bottom', height: number) => height > 0
+      ? `<div data-preview-box-gap="${side}" aria-hidden="true" style="height:${height}px"></div>` : ''
+    body = gap('top', gapTop) + body + gap('bottom', gapBottom)
+    return box.kind === 'spoilerbox' ? this.renderSpoilerbox(box, body) : this.renderBox(box, body)
   }
 
   /** Markup wrapping an unescaped literal paragraph, independent of its text. */
@@ -858,6 +895,43 @@ export class HTMLRenderer extends Visitor<string> {
       return this.renderLines(node)
     }
     return this.renderChildSequence(node, children, 0, children.length)
+  }
+
+  /**
+   * Render only the provided sibling slice of `RedNode`s to HTML.
+   *
+   * Each node retains its real `parent` / `previousSibling` / `nextSibling`
+   * links from the full Red tree, so sibling-context rules (block boundaries,
+   * code-block neighbors) remain exact without rendering untouched siblings.
+   *
+   * Invariant: `render(root) === renderSlice(root.children)`.
+   */
+  renderSlice(nodes: readonly RedNode[]): string {
+    if (nodes.length === 0) return ''
+    const parent = nodes[0].parent ?? nodes[0]
+    this.beginRender(parent)
+    if (
+      nodes[0].parent !== null &&
+      this.options.lineHandles === true &&
+      bearsLines(parent) &&
+      (this.options.idMode ?? HTMLRenderer.idMode) !== 'none'
+    ) {
+      return this.renderLines(parent, nodes)
+    }
+    return this.renderChildSequence(parent, nodes, 0, nodes.length)
+  }
+
+  /**
+   * Render children `[from, to)` of `parent` without flattening its `RedSumTree`.
+   *
+   * Runs in O(log₆₄ B + (to - from)) instead of O(B) on wide documents.
+   */
+  renderChildSlice(parent: RedNode, from: number, to: number): string {
+    const clampedFrom = Math.max(0, from)
+    const clampedTo = Math.min(parent.childCount, to)
+    if (clampedTo <= clampedFrom) return ''
+    const slice = parent.sliceChildren(clampedFrom, clampedTo)
+    return this.renderSlice(slice)
   }
 
   /**
@@ -969,8 +1043,13 @@ export class HTMLRenderer extends Visitor<string> {
    * highlight, and osu!'s edge trimming (`trimOsuEdges`) matches spaces and a
    * newline as one run at a box's edge — wrapping the spaces would split it.
    */
-  private renderLines(node: RedNode, children: readonly RedNode[] = node.children): string {
-    this.osuLinkContext = ''
+  private renderLines(
+    node: RedNode,
+    children: readonly RedNode[] = node.children,
+    initialLinkContext = '',
+  ): string {
+    this.osuLinkContext = initialLinkContext
+    this.osuLinkForward = ''
     // El plan se calcula una vez para toda la lista: sus índices son globales a
     // los hijos, no a la línea, y un target nunca cruza un bloque.
     const spans = this.linkifiesOsuUrls ? HTMLRenderer.osuSpanningLinks(node, children) : null
@@ -2442,7 +2521,7 @@ export class HTMLRenderer extends Visitor<string> {
    * la costura entre ambos no se toca aquí, ya la decide el sistema de
    * newlines a nivel de árbol (ver `WIDTHLESS_CLOSE`).
    */
-  private renderOsuSpoilerbox(node: RedNode, title: string, extra: string): string {
+  private renderOsuSpoilerbox(node: RedNode, title: string, extra: string, windowedBody?: string): string {
     const closer = this.osuTitleCloser(node)
     if (closer) title = title.split(closer).join('')
     const frames = this.osuTitleFrames(node)
@@ -2450,6 +2529,9 @@ export class HTMLRenderer extends Visitor<string> {
       `<a class="js-spoilerbox__link bbcode-spoilerbox__link" href="#">` +
       `<span class="bbcode-spoilerbox__link-icon"></span>` +
       `<span class="bbcode-spoilerbox__link-text">${title}</span></a>`
+    if (windowedBody !== undefined) {
+      return `${head}<div class="js-spoilerbox__body bbcode-spoilerbox__body">${windowedBody}</div></div>`
+    }
     // Lo que el título publica DESPUÉS del `</div>` del wrapper: sólo texto, y
     // sólo cuando algo del título lo partió (ver `osuTitleTailText`).
     const tailText = frames === null && closer === null
@@ -2502,7 +2584,7 @@ export class HTMLRenderer extends Visitor<string> {
    */
   private osuTitleFrames(node: RedNode): RedNode[] | null {
     const frames: RedNode[] = []
-    let cur: RedNode | undefined = node.children[0]
+    let cur = node.childAt(0)
     while (cur !== undefined && cur.kind === 'title_div') {
       frames.push(cur)
       cur = cur.children[0]
@@ -2629,14 +2711,14 @@ export class HTMLRenderer extends Visitor<string> {
     return this.hasOwnTitle(node) ? this.renderTitle(node, 'SPOILER') : 'SPOILER'
   }
 
-  private renderSpoilerbox(node: RedNode): string {
+  private renderSpoilerbox(node: RedNode, windowedBody?: string): string {
     if (this.isOsu()) {
       // Un [spoilerbox] sin título propio se rotula SPOILER, en mayúsculas.
-      return this.renderOsuSpoilerbox(node, this.osuBoxTitle(node), this.bareTitleAttr(node))
+      return this.renderOsuSpoilerbox(node, this.osuBoxTitle(node), this.bareTitleAttr(node), windowedBody)
     }
     const title = this.renderTitle(node, 'Spoiler')
     const bare = this.bareTitleAttr(node)
-    const { body, tail } = this.splitBoxTail(node)
+    const { body, tail } = windowedBody === undefined ? this.splitBoxTail(node) : { body: windowedBody, tail: null }
     const isLyne = this.options.theme === 'lyne' || this.options.dialect === 'lyne'
     const bodyCls = isLyne ? 'bb-box-body' : 'bbcode-box-body'
     // El wrapper agrupa el título en un solo flex item (ver renderBox) y usa
@@ -2655,15 +2737,15 @@ export class HTMLRenderer extends Visitor<string> {
     return tail !== null ? details + tail : details
   }
 
-  private renderBox(node: RedNode): string {
+  private renderBox(node: RedNode, windowedBody?: string): string {
     if (this.isOsu()) {
       // osu no distingue box de spoilerbox: es la misma construcción, y sin
       // título propio rotula SPOILER igual que `[spoilerbox]`.
-      return this.renderOsuSpoilerbox(node, this.osuBoxTitle(node), this.bareTitleAttr(node))
+      return this.renderOsuSpoilerbox(node, this.osuBoxTitle(node), this.bareTitleAttr(node), windowedBody)
     }
     const title = this.renderTitle(node, 'Box')
     const bare = this.bareTitleAttr(node)
-    const { body, tail } = this.splitBoxTail(node)
+    const { body, tail } = windowedBody === undefined ? this.splitBoxTail(node) : { body: windowedBody, tail: null }
     const isLyne = this.options.theme === 'lyne' || this.options.dialect === 'lyne'
     const bodyCls = isLyne ? 'bb-box-body' : 'bbcode-box-body'
     // boxw = box con líneas y fondo (estilo Lyne). [box] normal queda limpio
