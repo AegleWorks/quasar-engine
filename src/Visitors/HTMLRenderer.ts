@@ -2871,7 +2871,13 @@ export class HTMLRenderer extends Visitor<string> {
    */
   private boxAccentStyle(node: RedNode, suffix: 'box' | 'table' | 'columns' = 'box'): string {
     const color = sanitizeColor(String(node.metadata?.color ?? ''), this.tokenResolver)
-    if (!color) return ''
+    // Accent custom properties inherit. Without a local reset, a nested box
+    // with no explicit accent accidentally borrows its parent's title color,
+    // so deeper titles can keep the old Aura theme after a restyle. Reset this
+    // container's palette slots; an explicit accent below overrides them.
+    if (!color) {
+      return ` style="--${suffix}-accent:initial;--${suffix}-border:initial;--${suffix}-bg:initial;"`
+    }
     const border = this.hexToRgba(color, 0.35)
     const bg = this.hexToRgba(color, 0.08)
     return ` style="--${suffix}-accent:${color};--${suffix}-border:${border};--${suffix}-bg:${bg};"`
