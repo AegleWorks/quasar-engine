@@ -8,7 +8,13 @@
  * Plugins can register custom serializers for custom tags.
  */
 
-import { RedNode } from '../Syntax/RedNode'
+import { RedNode, isRedTreeMutated } from '../Syntax/RedNode'
+import {
+  GREEN_FLAG_HAS_DOLLAR,
+  GREEN_FLAG_HAS_SAME_NAME_NEST,
+  GREEN_FLAG_NON_CANONICAL_EXPORT,
+  type GreenNode,
+} from '../Syntax/GreenNode'
 import { Visitor } from './Visitor'
 import type { VisitorContext } from './Visitor'
 import { TagRegistry, extractTextContent, type TagDefinition } from '../Model/TagRegistry'
@@ -47,6 +53,12 @@ export type BBCodeExportOptions = {
   target?: ExportTarget
   tokens?: TokenSource
   resolveTokens?: boolean
+  /**
+   * Optional exact source string backing `root`. When provided and the Green
+   * tree proves zero export rewrites apply, `export()` returns `source` in O(1)
+   * without materializing Red nodes or walking the tree.
+   */
+  source?: string
 }
 
 /**
@@ -454,6 +466,9 @@ export class BBCodeExporter extends Visitor<string> {
   private expandTokens: TokenResolverFn | null = null
   /** Set while an effect paints its segments onto its children. */
   private paint: PaintState | null = null
+  /** Structural-sharing cache of serialized `'group'` subtrees (Studio color/effect runs). */
+  private groupExportCacheOsu = new WeakMap<GreenNode, string>()
+  private groupExportCacheMiliastry = new WeakMap<GreenNode, string>()
 
   /**
    * What the tree being exported means under osu!'s rules — the ONE place the
@@ -566,22 +581,51 @@ export class BBCodeExporter extends Visitor<string> {
       this.tokens = tokens
       this.tokenResolver = toTokenResolver(tokens)
     }
+    let sourceOpt: string | undefined
     try {
       if (typeof targetOrOptions === 'string') {
         this.target = targetOrOptions
         if (options?.tokens !== undefined) overrideTokens(options.tokens)
         if (options?.resolveTokens !== undefined) this.explicitResolveTokens = options.resolveTokens
+        sourceOpt = options?.source
       } else if (targetOrOptions && typeof targetOrOptions === 'object') {
         if (targetOrOptions.target !== undefined) this.target = targetOrOptions.target
         if (targetOrOptions.tokens !== undefined) overrideTokens(targetOrOptions.tokens)
         if (targetOrOptions.resolveTokens !== undefined) this.explicitResolveTokens = targetOrOptions.resolveTokens
+        sourceOpt = targetOrOptions.source
       }
+
+      const green = root.green
+      const flags = green.syntaxFlags
+      const unmutated = !isRedTreeMutated(root) && this.registry.customTags() === null
+      const expandingTokens = this.tokenResolver !== undefined && this.shouldResolveTokens()
+      const canPassthrough =
+        unmutated &&
+        (flags & GREEN_FLAG_NON_CANONICAL_EXPORT) === 0 &&
+        (!expandingTokens || (flags & GREEN_FLAG_HAS_DOLLAR) === 0)
+      const needsFlattenCheck =
+        this.target === 'osu' &&
+        (!unmutated || (flags & (GREEN_FLAG_NON_CANONICAL_EXPORT | GREEN_FLAG_HAS_SAME_NAME_NEST)) !== 0)
+
+      // O(1) exact passthrough: when the parsed Green tree proves every node
+      // serializes identically to its source span (and no osu! nesting flatten
+      // can trigger), return `source` directly without walking or materializing
+      // the Red tree.
+      if (
+        canPassthrough &&
+        !needsFlattenCheck &&
+        sourceOpt !== undefined &&
+        sourceOpt.length === green.width
+      ) {
+        return sourceOpt
+      }
+
       const raw = this.visit(root)
       // osu! cannot nest a tag inside an identical one (see
       // `Edits/Rules/flattenOsuNesting.ts`'s doc comment and the
       // `quasar-nested-color-is-supported` memory) — every other target is
       // untouched, so this can never change what the default preview shows.
-      return this.target === 'osu' ? flattenOsuUnsupportedNesting(raw) : raw
+      return needsFlattenCheck ? flattenOsuUnsupportedNesting(raw) : raw
     } finally {
       this.target = saved.target
       this.tokens = saved.tokens
@@ -829,6 +873,27 @@ export class BBCodeExporter extends Visitor<string> {
 
     // Document root
     if (node.kind === 'document') {
+      return this.exportChildren(node)
+    }
+
+    // Studio inline groups (`group` nodes wrapping compiled colour/size runs):
+    // reuse serialized BBCode across slider drags whenever the immutable GreenNode
+    // subtree is structurally shared and no contextual export state is active.
+    if (node.kind === 'group') {
+      if (
+        this.paint === null &&
+        this.expandTokens === null &&
+        this.registry.customTags() === null &&
+        (this.target === 'osu' || this.target === 'miliastry') &&
+        !isRedTreeMutated(node)
+      ) {
+        const cache = this.target === 'osu' ? this.groupExportCacheOsu : this.groupExportCacheMiliastry
+        const hit = cache.get(node.green)
+        if (hit !== undefined) return hit
+        const out = this.exportChildren(node)
+        cache.set(node.green, out)
+        return out
+      }
       return this.exportChildren(node)
     }
 

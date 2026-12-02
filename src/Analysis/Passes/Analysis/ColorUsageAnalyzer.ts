@@ -34,7 +34,8 @@ import type { AnalyzerPass } from '../../Contracts/Pass'
 import type { PipelineContext } from '../../Contracts/PipelineContext'
 import type { Contribution } from '../../Contracts/Contribution'
 import { ContributionKind } from '../../Contracts/Contribution'
-import type { GreenNode } from '../../../Syntax/GreenNode'
+import { GREEN_FLAG_HAS_COLOR, type GreenNode } from '../../../Syntax/GreenNode'
+import type { GreenSumNode } from '../../../Syntax/ChildSumTree'
 import { extractHex } from '../../Utils/color-utils'
 
 // ── Types ─────────────────────────────────────────────────────────
@@ -103,19 +104,48 @@ export class ColorUsageAnalyzer implements AnalyzerPass {
   // ── Private ─────────────────────────────────────────────────────
 
   private walk(node: GreenNode, sink: Contribution[], start: number): void {
+    // Only `color` nodes emit contributions; skip subtrees without GREEN_FLAG_HAS_COLOR in O(1).
+    if ((node.syntaxFlags & GREEN_FLAG_HAS_COLOR) === 0) return
     const contribution = colorUsageContributionAt(node, start)
     if (contribution !== null) sink.push(contribution)
+
+    const sum = node.sumTree
+    if (sum !== null) {
+      if ((sum.syntaxFlags & GREEN_FLAG_HAS_COLOR) === 0) return
+      let offset = start + node.leadingWidth
+      const visitSum = (tree: GreenSumNode): void => {
+        if ((tree.syntaxFlags & GREEN_FLAG_HAS_COLOR) === 0) {
+          offset += tree.width
+          return
+        }
+        if ('items' in tree) {
+          const items = tree.items
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i]
+            if ((item.syntaxFlags & GREEN_FLAG_HAS_COLOR) !== 0) {
+              this.walk(item, sink, offset)
+            }
+            offset += item.width
+          }
+          return
+        }
+        const kids = tree.children
+        for (let i = 0; i < kids.length; i++) visitSum(kids[i])
+      }
+      visitSum(sum)
+      return
+    }
 
     const children = node.children as readonly GreenNode[]
     if (children.length === 0) return
 
-    // Offsets are accumulated here rather than through `childOffsets`, which
-    // allocates one array per element node. A document is mostly element
-    // nodes; the array existed for one addition and was garbage immediately.
     let offset = start + node.leadingWidth
     for (let i = 0; i < children.length; i++) {
-      this.walk(children[i], sink, offset)
-      offset += children[i].width
+      const child = children[i]
+      if ((child.syntaxFlags & GREEN_FLAG_HAS_COLOR) !== 0) {
+        this.walk(child, sink, offset)
+      }
+      offset += child.width
     }
   }
 }

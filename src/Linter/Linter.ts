@@ -7,7 +7,13 @@
  * Rules can be added via the Plugin API.
  */
 
-import { RedNode } from '../Syntax/RedNode'
+import { RedNode, isRedTreeMutated } from '../Syntax/RedNode'
+import {
+  GREEN_FLAG_HAS_BOLD,
+  GREEN_FLAG_LINT_UNCLEAN,
+  type GreenNode,
+} from '../Syntax/GreenNode'
+import type { GreenSumNode } from '../Syntax/ChildSumTree'
 import type { SemanticAnalyzer, Validator } from '../Semantic/SemanticAnalyzer'
 import { openingTagName, closingTagNameRange } from '../Semantic/SemanticAnalyzer'
 import type { Diagnostic, FixOperation } from '../Types/diagnostics'
@@ -153,6 +159,7 @@ export function registerLinterFixes(): void {
 
 export class Linter {
   private rules: Map<string, LintRule> = new Map()
+  private readonly _builtins = new WeakSet<LintRule>()
   private readonly legacyFixes: boolean
   private readonly onLegacyFix?: (newSource: string) => void
 
@@ -167,6 +174,11 @@ export class Linter {
    * Register a lint rule.
    */
   register(rule: LintRule): void {
+    this.rules.set(rule.code, rule)
+  }
+
+  private registerBuiltin(rule: LintRule): void {
+    this._builtins.add(rule)
     this.rules.set(rule.code, rule)
   }
 
@@ -202,21 +214,39 @@ export class Linter {
   lint(root: RedNode, source: string): LintResult {
     const issues: LintIssue[] = []
     const result = { issues, errorCount: 0, warningCount: 0, infoCount: 0, hintCount: 0 }
+    if (this.rules.size === 0) return result
 
-    // Build node index
-    const allNodes = new Map<string, RedNode>()
-    root.walk(node => { allNodes.set(node.id, node) })
+    // Lazy node index: built-in rules never read `context.allNodes`, so only
+    // materialize the full Map when a custom rule actually accesses it.
+    let cachedAllNodes: Map<string, RedNode> | null = null
+    const context: LintContext = {
+      source,
+      get allNodes(): Map<string, RedNode> {
+        if (cachedAllNodes === null) {
+          cachedAllNodes = new Map<string, RedNode>()
+          root.walk(node => { cachedAllNodes!.set(node.id, node) })
+        }
+        return cachedAllNodes
+      },
+    }
 
-    const context: LintContext = { source, allNodes }
+    const activeRules = Array.from(this.rules.values())
+    let builtinsOnly = true
+    for (let i = 0; i < activeRules.length; i++) {
+      if (!this._builtins.has(activeRules[i])) {
+        builtinsOnly = false
+        break
+      }
+    }
 
-    // Walk tree and apply rules
-    root.walk(node => {
-      for (const [, rule] of this.rules) {
+    const applyRules = (node: RedNode): void => {
+      for (let i = 0; i < activeRules.length; i++) {
         try {
-          const r = rule.validate(node, context)
+          const r = activeRules[i].validate(node, context)
           if (r) {
             const items = Array.isArray(r) ? r : [r]
-            for (const issue of items) {
+            for (let j = 0; j < items.length; j++) {
+              const issue = items[j]
               issues.push(issue)
               switch (issue.severity) {
                 case 'error': result.errorCount++; break
@@ -230,13 +260,63 @@ export class Linter {
           // Rule error shouldn't break linting
         }
       }
-    })
+    }
 
+    // O(1) monoid pruning when only built-in rules are active on an unmutated
+    // tree: every built-in rule condition (`no-nested-bold`, `no-empty-tags`,
+    // `max-quote-depth`, `invalid-url-protocol`) sets `GREEN_FLAG_LINT_UNCLEAN`
+    // (or `GREEN_FLAG_HAS_BOLD` directly under a `bold` parent).
+    if (builtinsOnly && !isRedTreeMutated(root)) {
+      const walkPruned = (node: RedNode): void => {
+        applyRules(node)
+        const mask = node.kind === 'bold'
+          ? (GREEN_FLAG_LINT_UNCLEAN | GREEN_FLAG_HAS_BOLD)
+          : GREEN_FLAG_LINT_UNCLEAN
+        const green: GreenNode = node.green
+        const sumTree = green.sumTree
+        if (sumTree !== null) {
+          if ((sumTree.syntaxFlags & mask) === 0) return
+          const visitSum = (tree: GreenSumNode, baseIdx: number): void => {
+            if ((tree.syntaxFlags & mask) === 0) return
+            if ('items' in tree) {
+              const items = tree.items
+              for (let i = 0; i < items.length; i++) {
+                if ((items[i].syntaxFlags & mask) !== 0) {
+                  const child = node.childAt(baseIdx + i)
+                  if (child !== undefined) walkPruned(child)
+                }
+              }
+              return
+            }
+            const kids = tree.children
+            let idx = baseIdx
+            for (let i = 0; i < kids.length; i++) {
+              const c = kids[i]
+              if ((c.syntaxFlags & mask) !== 0) visitSum(c, idx)
+              idx += c.count
+            }
+          }
+          visitSum(sumTree, 0)
+          return
+        }
+        const gKids = green.children
+        for (let i = 0; i < gKids.length; i++) {
+          if ((gKids[i].syntaxFlags & mask) !== 0) {
+            const child = node.childAt(i)
+            if (child !== undefined) walkPruned(child)
+          }
+        }
+      }
+      walkPruned(root)
+      return result
+    }
+
+    root.walk(applyRules)
     return result
   }
 
   private registerBuiltinRules(): void {
-    this.register({
+    this.registerBuiltin({
       code: 'no-nested-bold',
       severity: 'warning',
       description: 'Nested bold tags are redundant',
@@ -274,7 +354,7 @@ export class Linter {
       },
     })
 
-    this.register({
+    this.registerBuiltin({
       code: 'no-empty-tags',
       severity: 'hint',
       description: 'Empty tags have no effect',
@@ -298,7 +378,7 @@ export class Linter {
       },
     })
 
-    this.register({
+    this.registerBuiltin({
       code: 'max-quote-depth',
       severity: 'warning',
       description: 'Quote blocks should not be nested more than 3 levels deep',
@@ -324,7 +404,7 @@ export class Linter {
       },
     })
 
-    this.register({
+    this.registerBuiltin({
       code: 'invalid-url-protocol',
       severity: 'error',
       description: 'URLs must start with http:// or https:// (javascript:, file:, etc. are not allowed)',

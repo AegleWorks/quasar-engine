@@ -205,6 +205,10 @@ export class PaletteRemapDecision implements DecisionPass {
    * so each distinct colour needs to be matched once.
    */
   private nearestCache = new Map<string, string>()
+  /** Memoized sampled ramp + `[color=#HEX]` tags per `(count, easing)` so repeated gradients avoid O(N) OKLab blends and string allocations. */
+  private rampCache = new Map<string, { readonly hexes: readonly string[]; readonly tags: readonly string[] }>()
+  /** Memoized `[color=#HEX]` replacement strings per target hex. */
+  private colorTagCache = new Map<string, string>()
 
   /**
    * Substitution tables, rebuilt per `run` so the pass stays reusable and
@@ -253,64 +257,106 @@ export class PaletteRemapDecision implements DecisionPass {
 
   // ── Colours ─────────────────────────────────────────────────────
 
+  private colorTagFor(hex: string): string {
+    const cached = this.colorTagCache.get(hex)
+    if (cached !== undefined) return cached
+    const tag = `[color=${hex}]`
+    this.colorTagCache.set(hex, tag)
+    return tag
+  }
+
+  private sampleRamp(count: number, easing: GradientModel['easing']): { readonly hexes: readonly string[]; readonly tags: readonly string[] } {
+    const key = `${count}:${easing}`
+    const cached = this.rampCache.get(key)
+    if (cached !== undefined) return cached
+    const hexes = new Array<string>(count)
+    const tags = new Array<string>(count)
+    const denom = count - 1
+    for (let i = 0; i < count; i++) {
+      const hex = this.samplePalette(ease(i / denom, easing))
+      hexes[i] = hex
+      tags[i] = this.colorTagFor(hex)
+    }
+    const entry = { hexes, tags }
+    this.rampCache.set(key, entry)
+    return entry
+  }
+
   private planColors(
     colors: readonly SemanticContribution[],
     gradients: readonly SemanticContribution[],
     actions: RemapAction[],
   ): void {
-    if (this.palette.colors.length === 0 || colors.length === 0) return
+    const colorLen = colors.length
+    if (this.palette.colors.length === 0 || colorLen === 0) return
 
-    // Which gradient, if any, each colour tag belongs to, plus its exact
-    // ordinal and run length so sampling is O(1) instead of `indexOf` O(M²).
-    const memberInfo = new Map<
-      SemanticContribution,
-      { readonly gradient: SemanticContribution; readonly index: number; readonly count: number }
-    >()
-    const colorsByStart = colors
+    // Flat typed arrays + two-pointer sweep over sorted `colors` & `gradients`:
+    // avoids allocating a 34k-entry Map, per-gradient arrays, and binary searches.
+    const memberGrad = new Int32Array(colorLen).fill(-1)
+    const memberIdx = new Int32Array(colorLen)
+    const gradRamps: Array<{ readonly hexes: readonly string[]; readonly tags: readonly string[] } | undefined> =
+      new Array(gradients.length)
+    const insideIdx: number[] = []
+    let sweepStart = 0
 
     for (let g = 0; g < gradients.length; g++) {
       const gradient = gradients[g]
       // A doubtful gradient must not drive ramp sampling.
       if (gradient.confidence < this.minConfidence) continue
 
-      let lo = 0
-      let hi = colorsByStart.length
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1
-        if (colorsByStart[mid].range.start < gradient.range.start) lo = mid + 1
-        else hi = mid
+      const gStart = gradient.range.start
+      const gEnd = gradient.range.end
+      // Back up if a nested gradient overlaps a previous one; otherwise advance linearly.
+      if (sweepStart > 0 && colors[sweepStart - 1].range.start >= gStart) {
+        let lo = 0
+        let hi = sweepStart
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1
+          if (colors[mid].range.start < gStart) lo = mid + 1
+          else hi = mid
+        }
+        sweepStart = lo
+      } else {
+        while (sweepStart < colorLen && colors[sweepStart].range.start < gStart) sweepStart++
       }
 
-      const inside: SemanticContribution[] = []
-      for (let i = lo; i < colorsByStart.length; i++) {
-        const color = colorsByStart[i]
-        if (color.range.start > gradient.range.end) break
-        if (color.range.end <= gradient.range.end) inside.push(color)
+      insideIdx.length = 0
+      for (let i = sweepStart; i < colorLen; i++) {
+        const cRange = colors[i].range
+        if (cRange.start > gEnd) break
+        if (cRange.end <= gEnd) insideIdx.push(i)
       }
       // A gradient needs at least two members before "position along it" means
       // anything; a degenerate one is treated as standalone colours.
-      const count = inside.length
+      const count = insideIdx.length
       if (count < 2) continue
 
+      const gModel = gradient.metadata.model as GradientModel
+      gradRamps[g] = this.sampleRamp(count, gModel.easing)
       for (let i = 0; i < count; i++) {
-        memberInfo.set(inside[i], { gradient, index: i, count })
+        const ci = insideIdx[i]
+        memberGrad[ci] = g
+        memberIdx[ci] = i
       }
     }
 
-    for (let i = 0; i < colors.length; i++) {
+    for (let i = 0; i < colorLen; i++) {
       const color = colors[i]
       const model = color.metadata.model as ColorUsageModel
-      const membership = memberInfo.get(color)
+      const gi = memberGrad[i]
 
       let to: string
+      let replacement: string
       let confidence: number
-      if (membership !== undefined) {
-        const gModel = membership.gradient.metadata.model as GradientModel
-        const t = membership.index / (membership.count - 1)
-        to = this.samplePalette(ease(t, gModel.easing))
-        confidence = membership.gradient.confidence
+      if (gi !== -1) {
+        const ramp = gradRamps[gi]!
+        const idx = memberIdx[i]
+        to = ramp.hexes[idx]
+        replacement = ramp.tags[idx]
+        confidence = gradients[gi].confidence
       } else {
         to = this.nearestPaletteColor(model.hex)
+        replacement = this.colorTagFor(to)
         confidence = color.confidence
       }
 
@@ -322,12 +368,12 @@ export class PaletteRemapDecision implements DecisionPass {
         kind: 'recolor',
         payload: {
           range: { start: model.openStart, end: model.openEnd },
-          replacement: `[color=${to}]`,
+          replacement,
           from: model.hex,
           to,
           confidence,
           recommended: confidence >= this.minConfidence,
-          gradient: membership !== undefined,
+          gradient: gi !== -1,
         },
       })
     }

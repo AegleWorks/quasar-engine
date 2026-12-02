@@ -34,7 +34,7 @@ import type { AnalyzerPass } from '../../Contracts/Pass'
 import type { PipelineContext } from '../../Contracts/PipelineContext'
 import type { Contribution } from '../../Contracts/Contribution'
 import { ContributionKind } from '../../Contracts/Contribution'
-import type { GreenNode } from '../../../Syntax/GreenNode'
+import { GREEN_FLAG_HAS_COLOR_RUN, type GreenNode } from '../../../Syntax/GreenNode'
 import { childOffsets } from '../../../Syntax/GreenNode'
 import type { GreenSumLeaf, GreenSumBranch, GreenSumNode } from '../../../Syntax/ChildSumTree'
 import { hexToOklabCached, mixOklabToHex, perceptualDistanceOklab, hexToRgb } from '../../../Utils/ColorMath'
@@ -174,15 +174,42 @@ export class GradientAnalyzer implements AnalyzerPass {
     nodeStart: number = 0,
     minConfidence: number = 0.6,
   ): void {
-    const children = node.children as GreenNode[]
-    if (children.length === 0) return
+    // O(1) monoid prune: no descendant parent in this subtree has >= 3 direct color children.
+    if ((node.syntaxFlags & GREEN_FLAG_HAS_COLOR_RUN) === 0 || node.childCount === 0) return
     this.collapsibleGradientsAt(node, nodeStart, sink, minConfidence)
-    // Los desplazamientos se acumulan sobre la marcha, que es lo mismo que
-    // hace `childOffsets` pero sin el array.
     let offset = nodeStart + node.leadingWidth
+    const sum = node.sumTree
+    if (sum !== null) {
+      if ((sum.syntaxFlags & GREEN_FLAG_HAS_COLOR_RUN) === 0) return
+      const visitTree = (tree: GreenSumNode): void => {
+        if ((tree.syntaxFlags & GREEN_FLAG_HAS_COLOR_RUN) === 0) {
+          offset += tree.width
+          return
+        }
+        if ('items' in tree) {
+          const items = tree.items
+          for (let i = 0; i < items.length; i++) {
+            const c = items[i]
+            if ((c.syntaxFlags & GREEN_FLAG_HAS_COLOR_RUN) !== 0) {
+              this.collectCollapsibleGradients(c, sink, offset, minConfidence)
+            }
+            offset += c.width
+          }
+          return
+        }
+        const kids = tree.children
+        for (let i = 0; i < kids.length; i++) visitTree(kids[i])
+      }
+      visitTree(sum)
+      return
+    }
+    const children = node.children as GreenNode[]
     for (let i = 0; i < children.length; i++) {
-      this.collectCollapsibleGradients(children[i], sink, offset, minConfidence)
-      offset += children[i].width
+      const child = children[i]
+      if ((child.syntaxFlags & GREEN_FLAG_HAS_COLOR_RUN) !== 0) {
+        this.collectCollapsibleGradients(child, sink, offset, minConfidence)
+      }
+      offset += child.width
     }
   }
 
@@ -212,8 +239,9 @@ export class GradientAnalyzer implements AnalyzerPass {
     // un degradado. `childOffsets` asigna un array por nodo y
     // `extractSequences` otro más; hacerlo para todos era pagar dos
     // asignaciones por nodo del árbol para descartarlos acto seguido.
+    if ((node.syntaxFlags & GREEN_FLAG_HAS_COLOR_RUN) === 0) return 0
     const sum = node.sumTree
-    if (sum !== null && countTreeColors(sum) < MIN_SEQUENCE_LENGTH) return 0
+    if (sum !== null && sum.directColors < MIN_SEQUENCE_LENGTH) return 0
     const children = node.children as GreenNode[]
     if (children.length < MIN_SEQUENCE_LENGTH) return 0
     if (sum === null && countColorChildren(children) < MIN_SEQUENCE_LENGTH) return 0
@@ -640,30 +668,10 @@ export class GradientAnalyzer implements AnalyzerPass {
   }
 }
 
-/** Cuántos hijos directos son nodos `color`. Sin asignar nada. */
-const colorCounts = new WeakMap<GreenSumNode, number>()
-
-/** Only the changed branches of a wide list need a new colour count. */
-function countTreeColors(tree: GreenSumNode): number {
-  const known = colorCounts.get(tree)
-  if (known !== undefined) return known
-  let count = 0
-  if (tree.height === 0) {
-    count = countColorChildren((tree as GreenSumLeaf).items)
-  } else {
-    for (const child of (tree as GreenSumBranch).children) {
-      count += countTreeColors(child)
-      if (count >= MIN_SEQUENCE_LENGTH) break
-    }
-  }
-  colorCounts.set(tree, count)
-  return count
-}
-
 function countColorChildren(children: readonly GreenNode[]): number {
   let count = 0
   for (let i = 0; i < children.length; i++) {
-    if (children[i].kind === 'color') count++
+    if (children[i].kind === 'color' && ++count >= MIN_SEQUENCE_LENGTH) return count
   }
   return count
 }

@@ -10,7 +10,25 @@
  * Inspired by Roslyn's Semantic Model and LSP diagnostics.
  */
 
-import { RedNode, NO_DIAGNOSTICS } from '../Syntax/RedNode'
+import {
+  GREEN_FLAG_HAS_ALIGN,
+  GREEN_FLAG_HAS_BOLD,
+  GREEN_FLAG_HAS_COLOR_RUN,
+  GREEN_FLAG_HAS_CROSSING,
+  GREEN_FLAG_HAS_DOLLAR,
+  GREEN_FLAG_HAS_INLINE_CODE,
+  GREEN_FLAG_HAS_ITALIC,
+  GREEN_FLAG_HAS_NOTICE,
+  GREEN_FLAG_HAS_SAME_NAME_NEST,
+  GREEN_FLAG_HAS_STRIKE,
+  GREEN_FLAG_HAS_UNDERLINE,
+  GREEN_FLAG_HAS_URL,
+  GREEN_FLAG_LINT_UNCLEAN,
+  GREEN_FLAG_NON_CANONICAL_EXPORT,
+  type GreenNode,
+} from '../Syntax/GreenNode'
+import type { GreenSumNode } from '../Syntax/ChildSumTree'
+import { RedNode, NO_DIAGNOSTICS, isRedTreeMutated } from '../Syntax/RedNode'
 import { getBBCodeTagNames, isBlockKind, tagToNodeKind, type BBCodeDialect } from '../BBCode/BBCodeToGreenNode'
 import { MAX_NESTING_DEPTH } from '../BBCode/Parser'
 import type { NodeKind } from '../Types/core'
@@ -27,6 +45,7 @@ import {
 } from '../Types/diagnostics'
 import { collapsibleGradientsAt, type CollapsibleGradient } from '../Analysis/Passes/Analysis/GradientAnalyzer'
 import type { SourceSpan } from '../Incremental/IncrementalParser'
+import type { SourceReader } from '../Source/EditedText'
 import {
   toTokenResolver,
   type TokenResolverFn,
@@ -246,6 +265,8 @@ export interface AnalyzerContext {
   diagnostics: DiagnosticCollection
   /** Source text for position lookups */
   source: string
+  /** Lazy backing reader for `source` (avoids flattening multi-MB `EditedText`). */
+  sourceReader?: SourceReader
 }
 
 // ─── Analyze Result ────────────────────────────────────────────
@@ -375,7 +396,7 @@ const NO_CLOSING_TAG_EXPECTED = new Set<NodeKind>([
  * That single rule covers both shapes: `[b]x` (never closed) and `[b][i]x[/b]`
  * (where `[i]` is auto-closed by the legacy nesting rules).
  */
-export function isUnclosedTag(node: RedNode, source: string): boolean {
+export function isUnclosedTag(node: RedNode, source: SourceReader): boolean {
   if (NO_CLOSING_TAG_EXPECTED.has(node.kind)) return false
   const range = node.range
   return isUnclosedSpan(range.start, range.end, source)
@@ -386,7 +407,7 @@ export function isUnclosedTag(node: RedNode, source: string): boolean {
  * `node` does — down its last children, the only place one can. Text inserted
  * at that end lands inside the raw block, as literal code.
  */
-function unclosedRawEndsWith(node: RedNode, source: string): boolean {
+function unclosedRawEndsWith(node: RedNode, source: SourceReader): boolean {
   const end = node.range.end
   let cur = node
   for (;;) {
@@ -406,7 +427,7 @@ function unclosedRawEndsWith(node: RedNode, source: string): boolean {
  * without reading `node.range` — a read that materializes the pending lazy
  * shift of every displaced subtree (see `RedNode.setStart`).
  */
-function isUnclosedSpan(start: number, end: number, source: string): boolean {
+function isUnclosedSpan(start: number, end: number, source: SourceReader): boolean {
   // Por códigos de carácter y sin materializar el nombre: esto corre una vez
   // por nodo de elemento del documento, y `openingTagName` construía un array
   // de captura y una cadena en minúsculas para cada uno, casi siempre solo
@@ -446,7 +467,7 @@ function isTagNameChar(c: number): boolean {
  * nombre de apertura por `toLowerCase()`.
  */
 function endsWithClosingTagSpan(
-  source: string,
+  source: SourceReader,
   end: number,
   nameStart: number,
   nameEnd: number,
@@ -553,19 +574,33 @@ function emptyCandidates(): Candidates {
  * widths; `inCode` says whether an enclosing raw block makes its brackets
  * content rather than syntax.
  */
+const scratchGradients: CollapsibleGradient[] = []
+
+function hasEnoughDirectColors(green: GreenNode): boolean {
+  if ((green.syntaxFlags & GREEN_FLAG_HAS_COLOR_RUN) === 0) return false
+  if (green.sumTree !== null) return green.sumTree.directColors >= 3
+  const kids = green.children
+  let count = 0
+  for (let i = 0; i < kids.length; i++) {
+    if (kids[i].kind === 'color' && ++count >= 3) return true
+  }
+  return false
+}
+
 function collectCandidatesAt(
   node: RedNode,
   start: number,
   inCode: boolean,
-  source: string,
+  source: SourceReader,
   out: Candidates,
 ): void {
   const kind = node.kind
-  const width = node.green.width
+  const green = node.green
+  const width = green.width
 
   if (kind === 'text') {
     if (inCode) return
-    const text = node.text
+    const text = green.text
     // Three integer compares before any regex: this runs on every text leaf
     // of the document, and almost none of them are a bracketed tag.
     if (
@@ -591,26 +626,37 @@ function collectCandidatesAt(
   }
 
   if (kind === 'discarded_tag') {
-    const match = DISCARDED_CLOSING_TAG.exec(node.text)
+    const match = DISCARDED_CLOSING_TAG.exec(green.text)
     if (match) out.closers.push({ node, tag: match[1].toLowerCase(), start, end: start + width })
     return
   }
 
-  if (!NO_CLOSING_TAG_EXPECTED.has(kind) && isUnclosedSpan(start, start + width, source)) {
-    OPENING_TAG_RE.lastIndex = start
-    const match = OPENING_TAG_RE.exec(source)
+  if (
+    (green.trailingWidth === 0 || kind === 'center' || kind === 'box' || kind === 'spoilerbox' || kind === 'code') &&
+    !NO_CLOSING_TAG_EXPECTED.has(kind) &&
+    isUnclosedSpan(start, start + width, source)
+  ) {
+    let match: RegExpExecArray | null
+    if (typeof source === 'string') {
+      OPENING_TAG_RE.lastIndex = start
+      match = OPENING_TAG_RE.exec(source)
+    } else {
+      OPENING_TAG_RE.lastIndex = 0
+      match = OPENING_TAG_RE.exec(source.slice(start, Math.min(source.length, start + 64)))
+    }
     if (match) out.openers.push({ node, tag: match[1].toLowerCase(), start, end: start + width })
   }
 
-  if (node.childCount >= 3) {
-    const items: CollapsibleGradient[] = []
-    if (collapsibleGradientsAt(node.green, start, items) > 0) {
+  if (green.childCount >= 3 && hasEnoughDirectColors(green)) {
+    scratchGradients.length = 0
+    if (collapsibleGradientsAt(green, start, scratchGradients) > 0) {
       const children = node.children
       // Each run starts at one of the children; items come out in child
       // order, so one forward cursor over the offsets finds them all.
-      let offset = start + node.green.leadingWidth
+      let offset = start + green.leadingWidth
       let i = 0
-      for (const item of items) {
+      for (let k = 0; k < scratchGradients.length; k++) {
+        const item = scratchGradients[k]
         while (i < children.length && offset < item.range.start) {
           offset += children[i].green.width
           i++
@@ -619,6 +665,7 @@ function collectCandidatesAt(
           out.gradients.push({ parent: node, node: children[i], start: offset, item })
         }
       }
+      scratchGradients.length = 0
     }
   }
 }
@@ -731,11 +778,17 @@ function pairCrossings(openers: OpenerCandidate[], closers: CloserCandidate[]): 
  *
  * Returns null for nodes that do not correspond to a written tag.
  */
-export function openingTagName(node: RedNode, source: string): string | null {
+export function openingTagName(node: RedNode, source: SourceReader): string | null {
   const { start } = node.range
   if (start < 0 || start >= source.length || source.charCodeAt(start) !== 0x5b /* [ */) return null
-  OPENING_TAG_RE.lastIndex = start
-  const match = OPENING_TAG_RE.exec(source)
+  if (typeof source === 'string') {
+    OPENING_TAG_RE.lastIndex = start
+    const match = OPENING_TAG_RE.exec(source)
+    return match ? match[1].toLowerCase() : null
+  }
+  const head = source.slice(start, Math.min(source.length, start + 64))
+  OPENING_TAG_RE.lastIndex = 0
+  const match = OPENING_TAG_RE.exec(head)
   return match ? match[1].toLowerCase() : null
 }
 
@@ -750,7 +803,7 @@ export function openingTagName(node: RedNode, source: string): string | null {
  */
 export function closingTagNameRange(
   node: RedNode,
-  source: string,
+  source: SourceReader,
   name: string,
 ): { start: number; end: number } | null {
   const { end } = node.range
@@ -766,7 +819,7 @@ export function closingTagNameRange(
  * up. ASCII case folding is `| 32`, which is why the letter range is checked
  * first — folding a digit or `_` would corrupt it.
  */
-function endsWithClosingTag(source: string, end: number, name: string): boolean {
+function endsWithClosingTag(source: SourceReader, end: number, name: string): boolean {
   const start = end - name.length - 3
   if (start < 0) return false
   if (source.charCodeAt(start) !== 0x5b /* [ */) return false
@@ -1087,7 +1140,7 @@ const OSU_UNSUPPORTED_NESTING_KINDS = new Set<NodeKind>([
  * Falls back to the node's own range when there is no `]` inside it, which only
  * happens for nodes that are not written tags.
  */
-function openingTagRange(node: RedNode, source: string): { start: number; end: number } {
+function openingTagRange(node: RedNode, source: SourceReader): { start: number; end: number } {
   const close = source.indexOf(']', node.range.start)
   if (close < 0 || close >= node.range.end) return node.range
   return { start: node.range.start, end: close + 1 }
@@ -1101,7 +1154,7 @@ function openingTagRange(node: RedNode, source: string): { start: number; end: n
  * parser toma la dirección del cuerpo (`firstChildText`), así que un `https://`
  * delante de la dirección cae dentro del texto visible.
  */
-function openerHasValue(node: RedNode, source: string): boolean {
+function openerHasValue(node: RedNode, source: SourceReader): boolean {
   const lead = node.green.leadingWidth
   if (lead <= 0) return false
   const opener = source.slice(node.range.start, node.range.start + lead)
@@ -1124,7 +1177,7 @@ function openerHasValue(node: RedNode, source: string): boolean {
  */
 function missingProtocolEdit(
   node: RedNode,
-  source: string,
+  source: SourceReader,
   range: { start: number; end: number },
   href: string,
 ): { position: number; text: string } {
@@ -1141,10 +1194,18 @@ function missingProtocolEdit(
   }
 }
 
-function hrefRange(node: RedNode, source: string, href: string): { start: number; end: number } {
-  const idx = source.indexOf(href, node.range.start)
-  if (idx >= 0 && idx + href.length <= node.range.end) {
-    return { start: idx, end: idx + href.length }
+function hrefRange(node: RedNode, source: SourceReader, href: string): { start: number; end: number } {
+  if (typeof source === 'string') {
+    const idx = source.indexOf(href, node.range.start)
+    if (idx >= 0 && idx + href.length <= node.range.end) {
+      return { start: idx, end: idx + href.length }
+    }
+    return node.range
+  }
+  const slice = source.slice(node.range.start, node.range.end)
+  const rel = slice.indexOf(href)
+  if (rel >= 0) {
+    return { start: node.range.start + rel, end: node.range.start + rel + href.length }
   }
   return node.range
 }
@@ -1183,7 +1244,7 @@ interface DocumentMaps {
 interface AnalysisSnapshot {
   root: RedNode
   /** The text the tree's offsets are in. A tree over other text is not this pass. */
-  source: string
+  source: SourceReader
   /** The dialect the verdicts were worded for; see `analyze`'s suggestion. */
   dialect: BBCodeDialect
   collection: DiagnosticCollection
@@ -1238,12 +1299,18 @@ function syncSparseDependencies(
   const oldEnd = window.end - delta
   const retained = (node: RedNode, oldStart: number): boolean => {
     if (visited.has(node)) return true
-    if (oldStart >= window.start && oldStart < oldEnd) return false
+    if (oldStart >= window.start && oldStart < oldEnd) {
+      // `node` started inside the reparsed window and was not visited on the
+      // new tree — it was superseded by the reparse, not sitting in an
+      // untouched lazy page outside the window.
+      return !isAttached(node, root)
+    }
     const offset = oldStart < window.start ? oldStart : oldStart + delta
+    if (offset < 0 || offset >= sourceLength) return !isAttached(node, root)
     for (let found = root.findNodeAtOffset(offset); found; found = found.parent) {
       if (found === node) return true
     }
-    return false
+    return !isAttached(node, root)
   }
   for (let i = 0; i < snapshot.diagNodes.length; i++) {
     if (!retained(snapshot.diagNodes[i], snapshot.diagStarts[i])) return false
@@ -1300,27 +1367,128 @@ function deriveMaps(candidates: Candidates, previous?: AnalysisSnapshot): Docume
   return { literal, crossings, openers, crossedByNode, gradients, gradientsByNode }
 }
 
+const GREEN_CLEAN_DISQUALIFY =
+  GREEN_FLAG_HAS_CROSSING |
+  GREEN_FLAG_NON_CANONICAL_EXPORT |
+  GREEN_FLAG_HAS_DOLLAR |
+  GREEN_FLAG_HAS_SAME_NAME_NEST |
+  GREEN_FLAG_HAS_COLOR_RUN |
+  GREEN_FLAG_LINT_UNCLEAN
+
+function ancestorBitOf(kind: string): number {
+  switch (kind) {
+    case 'center':
+    case 'left':
+    case 'right':
+      return GREEN_FLAG_HAS_ALIGN
+    case 'bold': return GREEN_FLAG_HAS_BOLD
+    case 'italic': return GREEN_FLAG_HAS_ITALIC
+    case 'underline': return GREEN_FLAG_HAS_UNDERLINE
+    case 'strikethrough': return GREEN_FLAG_HAS_STRIKE
+    case 'url': return GREEN_FLAG_HAS_URL
+    case 'notice': return GREEN_FLAG_HAS_NOTICE
+    case 'inline_code': return GREEN_FLAG_HAS_INLINE_CODE
+    default: return 0
+  }
+}
+
 /**
  * Walk `node`'s subtree in pre-order, listing every node and collecting its
  * candidates. Offsets are accumulated from green widths, never read from
  * `range` — see `isUnclosedSpan`.
+ *
+ * When `fastGreenSkip` is enabled (built-in validators only, no token resolver)
+ * and a node has a `GreenSumTree`, subtrees whose monoid `syntaxFlags` prove
+ * zero candidates and zero built-in diagnostics are skipped in O(1) at branch
+ * level without materializing `RedNode`s or walking leaf children.
  */
 function collectSubtree(
   node: RedNode,
   start: number,
   inCode: boolean,
-  source: string,
+  source: SourceReader,
   out: Candidates,
   nodes: RedNode[],
+  fastGreenSkip: boolean = false,
+  ancestorMask: number = 0,
+  skipped?: { count: number },
+  allowMaterializedSkip: boolean = false,
 ): void {
   nodes.push(node)
   collectCandidatesAt(node, start, inCode, source, out)
+  const code = inCode || node.kind === 'code'
+  const nextMask = ancestorMask | ancestorBitOf(node.kind)
+
+  const sumTree = node.green.sumTree
+  if (
+    fastGreenSkip &&
+    !code &&
+    sumTree !== null &&
+    (allowMaterializedSkip || node.isLazySumTree) &&
+    sumTree.directColors < 3
+  ) {
+    const disqualify = GREEN_CLEAN_DISQUALIFY | nextMask
+    if ((sumTree.syntaxFlags & disqualify) === 0) {
+      if (skipped) skipped.count += sumTree.nodeCount
+      return
+    }
+    let offset = start + node.green.leadingWidth
+    let childIdx = 0
+    const walkSum = (tree: GreenSumNode): void => {
+      if ((tree.syntaxFlags & disqualify) === 0) {
+        if (skipped) skipped.count += tree.nodeCount
+        offset += tree.width
+        childIdx += tree.count
+        return
+      }
+      if ('items' in tree) {
+        const items = tree.items
+        for (let i = 0; i < items.length; i++) {
+          const g = items[i]
+          if ((g.syntaxFlags & disqualify) === 0) {
+            if (skipped) skipped.count += g.nodeCount
+          } else {
+            collectSubtree(
+              node.childAt(childIdx)!,
+              offset,
+              code,
+              source,
+              out,
+              nodes,
+              fastGreenSkip,
+              nextMask,
+              skipped,
+              allowMaterializedSkip,
+            )
+          }
+          offset += g.width
+          childIdx++
+        }
+        return
+      }
+      const kids = tree.children
+      for (let i = 0; i < kids.length; i++) walkSum(kids[i])
+    }
+    walkSum(sumTree)
+    return
+  }
+
   const children = node.children
   if (children.length === 0) return
-  const code = inCode || node.kind === 'code'
   let offset = start + node.green.leadingWidth
   for (let i = 0; i < children.length; i++) {
-    collectSubtree(children[i], offset, code, source, out, nodes)
+    collectSubtree(
+      children[i],
+      offset,
+      code,
+      source,
+      out,
+      nodes,
+      fastGreenSkip,
+      nextMask,
+      skipped,
+      allowMaterializedSkip,
+    )
     offset += children[i].green.width
   }
 }
@@ -1342,7 +1510,7 @@ function descendWindow(
   start: number,
   inCode: boolean,
   window: SourceSpan,
-  source: string,
+  source: SourceReader,
   out: Candidates,
   nodes: RedNode[],
   syncKept: boolean,
@@ -1511,6 +1679,11 @@ export class SemanticAnalyzer {
    */
   private _always: Validator[] = []
   private _byKind: Map<string, Validator[]> = new Map()
+  /** Built-in validator references (used to gate exact precondition fast-skips without ever bypassing custom validators). */
+  private readonly _builtins = new WeakSet<Validator>()
+  private _builtinCount = 0
+  /** True once a non-fast run (custom validator or token resolver) has attached diagnostics. */
+  private _hadNonFastRun = false
   /** Set by register/unregister; cleared by the next `rebuildDispatch`. */
   private _dispatchDirty: boolean = true
 
@@ -1564,6 +1737,8 @@ export class SemanticAnalyzer {
       }
     }
     this.registerBuiltinValidators()
+    for (const v of this.validators.values()) this._builtins.add(v)
+    this._builtinCount = this.validators.size
   }
 
   /**
@@ -1629,7 +1804,7 @@ export class SemanticAnalyzer {
    * track its content, which is why `DocumentModel.analyze` pairs this with
    * its own edit bookkeeping instead of trusting it alone.
    */
-  analysisIsCurrent(root: RedNode, source: string): boolean {
+  analysisIsCurrent(root: RedNode, source: SourceReader): boolean {
     const snapshot = this._snapshot
     return (
       snapshot !== null &&
@@ -1679,7 +1854,7 @@ export class SemanticAnalyzer {
    */
   analyze(
     root: RedNode,
-    source: string,
+    source: SourceReader,
     tokensOrOptions?: TokenSource | { tokens?: TokenSource },
   ): IndexedAnalyzeResult {
     this.restoredNodes = []
@@ -1698,10 +1873,18 @@ export class SemanticAnalyzer {
     }
     const startTime = performance.now()
     if (this._dispatchDirty) this.rebuildDispatch()
+    let fastGreenSkip = this._tokenResolver === undefined && this.validators.size <= this._builtinCount
+    if (fastGreenSkip) {
+      for (const v of this.validators.values()) {
+        if (!this._builtins.has(v)) { fastGreenSkip = false; break }
+      }
+    }
+    if (!fastGreenSkip) this._hadNonFastRun = true
+    const allowMaterializedSkip = fastGreenSkip && !this._hadNonFastRun && !isRedTreeMutated(root)
     // Sync lazy RedSumTree parent links and exact offsets for top-level children
-    // so `isAttached(c.node, root)` and cached `c.node.range` reads below agree
-    // with the new root (runs only on debounced/idle analysis, off keystrokes).
-    if (root.redTree !== null) void root.children
+    // when custom validators or token resolution are active; otherwise keep
+    // deferred RedSumTree subtrees lazy when proven clean directly on GreenNode.
+    if (root.redTree !== null && !fastGreenSkip) void root.children
 
     // One walk lists the nodes and collects the candidates; the maps are
     // derived from those before any validator runs, so a validator asking
@@ -1711,7 +1894,19 @@ export class SemanticAnalyzer {
     // 547 KB fixture); they are picked up per children list here instead.
     const candidates = emptyCandidates()
     const nodes: RedNode[] = []
-    collectSubtree(root, root.range.start, false, source, candidates, nodes)
+    const skipped = { count: 0 }
+    collectSubtree(
+      root,
+      root.range.start,
+      false,
+      source,
+      candidates,
+      nodes,
+      fastGreenSkip,
+      0,
+      skipped,
+      allowMaterializedSkip,
+    )
     const maps = deriveMaps(candidates)
 
     const diagnostics = createDiagnosticCollection()
@@ -1748,7 +1943,7 @@ export class SemanticAnalyzer {
     return {
       diagnostics,
       duration,
-      nodesAnalyzed: nodes.length,
+      nodesAnalyzed: nodes.length + skipped.count,
       scope: 'full',
       window: null,
       get allNodes(): Map<string, RedNode> { return indexNodes(root) },
@@ -1783,7 +1978,7 @@ export class SemanticAnalyzer {
    *   5. validate the window nodes and the marked ones;
    *   6. assemble the collection from every diagnostic-bearing node.
    */
-  analyzeWindow(root: RedNode, source: string, window: SourceSpan): IndexedAnalyzeResult | null {
+  analyzeWindow(root: RedNode, source: SourceReader, window: SourceSpan): IndexedAnalyzeResult | null {
     const snapshot = this._snapshot
     if (snapshot === null || snapshot.documentScoped) return null
     if (
@@ -2005,7 +2200,7 @@ export class SemanticAnalyzer {
    */
   private makeContext(
     root: RedNode,
-    source: string,
+    source: SourceReader,
     diagnostics: DiagnosticCollection,
     maps: DocumentMaps,
     flags: { sawAllNodes: boolean },
@@ -2025,7 +2220,10 @@ export class SemanticAnalyzer {
       get collapsibleGradients(): ReadonlyMap<string, CollapsibleGradient> { return maps.gradients },
       get gradientsByNode(): ReadonlyMap<RedNode, CollapsibleGradient> { return maps.gradientsByNode },
       diagnostics,
-      source,
+      get source(): string {
+        return typeof source === 'string' ? source : source.toString()
+      },
+      sourceReader: source,
     }
   }
 
@@ -2035,8 +2233,57 @@ export class SemanticAnalyzer {
     context: AnalyzerContext,
     diagnostics: DiagnosticCollection,
   ): void {
-    const always = this._always
+    const builtins = this._builtins
+    const rawAlways = this._always
     const byKind = this._byKind
+
+    // Filter out built-in always-validators whose document-wide precondition
+    // is empty for this pass (e.g. no unclosed tags, no crossed tags, no token
+    // resolver). Any custom validator always stays in `activeAlways`.
+    const activeAlways: Validator[] = []
+    for (let i = 0; i < rawAlways.length; i++) {
+      const v = rawAlways[i]
+      if (builtins.has(v)) {
+        if (v.code === 'unresolved-token' && !this._tokenResolver) continue
+        if (v.code === 'unclosed-tag' && context.openers.size === 0) continue
+        if (v.code === 'crossed-tags' && context.crossedTags.size === 0) continue
+      }
+      activeAlways.push(v)
+    }
+    const emptyTagOnly =
+      activeAlways.length === 1 &&
+      activeAlways[0].code === 'empty-tag' &&
+      builtins.has(activeAlways[0])
+
+    // When all `text` validators are built-ins (`unknown-tag`,
+    // `orphan-closing-tag`, `nesting-too-deep`), every one of them requires
+    // `[...]` delimiters — skip the map lookup and try/catch for plain prose.
+    const textValidators = byKind.get('text')
+    const fastSkipPlainText =
+      textValidators !== undefined &&
+      textValidators.every(
+        v =>
+          builtins.has(v) &&
+          (v.code === 'unknown-tag' || v.code === 'orphan-closing-tag' || v.code === 'nesting-too-deep'),
+      )
+
+    // Pre-filter `collapsible-gradient` on `color` nodes when the document has
+    // zero collapsible gradient runs.
+    const rawColor = byKind.get('color')
+    let activeColor = rawColor
+    if (rawColor !== undefined && context.gradientsByNode.size === 0) {
+      let filtered: Validator[] | null = null
+      for (let i = 0; i < rawColor.length; i++) {
+        const v = rawColor[i]
+        if (v.code === 'collapsible-gradient' && builtins.has(v)) {
+          if (filtered === null) filtered = rawColor.slice(0, i)
+        } else if (filtered !== null) {
+          filtered.push(v)
+        }
+      }
+      if (filtered !== null) activeColor = filtered
+    }
+
     for (let n = 0; n < nodes.length; n++) {
       const node = nodes[n]
       // Clear here rather than in a pass of its own, and only when there is
@@ -2044,21 +2291,50 @@ export class SemanticAnalyzer {
       // node in the document, and almost none of them carry diagnostics.
       if (node.diagnostics.length > 0) node.diagnostics = NO_DIAGNOSTICS
 
-      const specific = byKind.get(node.kind)
-      for (let i = 0; i < always.length; i++) {
-        const validator = always[i]
-        let verdict: Diagnostic | Diagnostic[] | null
-        try {
-          verdict = validator.validate(node, context)
-        } catch (error) {
-          // Un validador que revienta no puede tumbar el análisis.
-          console.warn(`[DocumentEngine] Validator ${validator.code} error:`, error)
+      const kind = node.kind
+
+      if (emptyTagOnly) {
+        if (
+          node.green.childCount === 0 &&
+          kind !== 'text' &&
+          kind !== 'spacing' &&
+          kind !== 'empty_line'
+        ) {
+          const validator = activeAlways[0]
+          let verdict: Diagnostic | Diagnostic[] | null
+          try {
+            verdict = validator.validate(node, context)
+          } catch (error) {
+            console.warn(`[DocumentEngine] Validator ${validator.code} error:`, error)
+            verdict = null
+          }
+          if (verdict) recordVerdict(node, verdict, diagnostics)
+        }
+      } else {
+        for (let i = 0; i < activeAlways.length; i++) {
+          const validator = activeAlways[i]
+          let verdict: Diagnostic | Diagnostic[] | null
+          try {
+            verdict = validator.validate(node, context)
+          } catch (error) {
+            // Un validador que revienta no puede tumbar el análisis.
+            console.warn(`[DocumentEngine] Validator ${validator.code} error:`, error)
+            continue
+          }
+          // Falsy, not `!== null`: a validator may be plain JS and return nothing
+          // at all, and an empty array is truthy either way.
+          if (verdict) recordVerdict(node, verdict, diagnostics)
+        }
+      }
+
+      if (kind === 'text' && fastSkipPlainText) {
+        const t = node.green.text
+        if (t.length < 3 || t.charCodeAt(0) !== 0x5b || t.charCodeAt(t.length - 1) !== 0x5d) {
           continue
         }
-        // Falsy, not `!== null`: a validator may be plain JS and return nothing
-        // at all, and an empty array is truthy either way.
-        if (verdict) recordVerdict(node, verdict, diagnostics)
       }
+
+      const specific = kind === 'color' ? activeColor : byKind.get(kind)
       if (specific !== undefined) {
         for (let i = 0; i < specific.length; i++) {
           const validator = specific[i]
@@ -2222,7 +2498,8 @@ export class SemanticAnalyzer {
         // back from there.
         if (!DEPRECATED_KINDS.has(node.kind)) return null
 
-        const spelling = openingTagName(node, ctx.source)
+        const src = ctx.sourceReader ?? ctx.source
+        const spelling = openingTagName(node, src)
         if (!spelling) return null
 
         const found = DEPRECATED_TAGS[spelling]
@@ -2232,13 +2509,13 @@ export class SemanticAnalyzer {
         // travel in `data` so the registry provider applies them as one atomic
         // fix — half a rename leaves an orphan `[/strike]` in the document.
         const openRange = { start: node.range.start + 1, end: node.range.start + 1 + spelling.length }
-        const closeRange = closingTagNameRange(node, ctx.source, spelling)
+        const closeRange = closingTagNameRange(node, src, spelling)
         // Renaming re-pairs closers when the new name's closer is already
         // in the body (`[strike]a[/s]b[/strike]`: `[s]` would close at
         // `[/s]`) or when there is no closer of its own to rename (`[strike]x`
         // becomes `[s]x`, and an unclosed-tag fix in the same batch writes
         // `[/strike]`, an orphan). Still offered, never batched.
-        const body = ctx.source.slice(node.range.start, closeRange ? closeRange.start : node.range.end).toLowerCase()
+        const body = src.slice(node.range.start, closeRange ? closeRange.start : node.range.end).toLowerCase()
         const repairs = closeRange !== null && !body.includes(`[/${found.replacement.toLowerCase()}]`)
 
         return createDiagnostic(
@@ -2248,7 +2525,7 @@ export class SemanticAnalyzer {
           {
             nodeId: node.id,
             nodeKind: node.kind,
-            range: openingTagRange(node, ctx.source),
+            range: openingTagRange(node, src),
             tags: ['deprecated'],
             data: {
               spelling,
@@ -2343,7 +2620,8 @@ export class SemanticAnalyzer {
         // different repair — by `crossed-tags` below.
         if (ctx.crossedTags.has(node)) return null
 
-        const name = openingTagName(node, ctx.source)
+        const src = ctx.sourceReader ?? ctx.source
+        const name = openingTagName(node, src)
 
         // The parser ALREADY closed the tag at `range.end`; the repair only
         // writes into the source the decision the tree already took. That is
@@ -2354,14 +2632,14 @@ export class SemanticAnalyzer {
         // same place: anything inserted there lands INSIDE it, as literal
         // code text. No position then, so no fix; once the raw block's own
         // closer is in, the next analysis offers this one after it.
-        const blocked = unclosedRawEndsWith(node, ctx.source)
+        const blocked = unclosedRawEndsWith(node, src)
         // An alignment or notice block shut by an enclosing closer, with a
         // newline right before that closer: osu! swallows that newline for
         // the closer that is there, and `[/centre]` written in front of it
         // swallows differently — the page changes (36 of 624 measured
         // shapes, and `docs/ai/NyuPenyu.sane.bbcode`). Offered, not batched.
         const end = node.range.end
-        const neutral = !(CROSSABLE_DIV_KINDS.has(node.kind) && end < ctx.source.length && ctx.source.charCodeAt(end - 1) === 10)
+        const neutral = !(CROSSABLE_DIV_KINDS.has(node.kind) && end < src.length && src.charCodeAt(end - 1) === 10)
         return createDiagnostic(
           'unclosed-tag',
           `Missing [/${name}] — the tag was closed automatically`,
@@ -2373,7 +2651,7 @@ export class SemanticAnalyzer {
             // wherever the parser shut it — 27 915 characters on the corpus —
             // and an underline that long says nothing about where to look.
             // Where it was shut is the related span.
-            range: openingTagRange(node, ctx.source),
+            range: openingTagRange(node, src),
             related: [{
               message: `Closed automatically here`,
               range: { start: node.range.end, end: node.range.end },
@@ -2446,7 +2724,7 @@ export class SemanticAnalyzer {
           {
             nodeId: node.id,
             nodeKind: node.kind,
-            range: openingTagRange(node, ctx.source),
+            range: openingTagRange(node, ctx.sourceReader ?? ctx.source),
             data: {
               tag: crossing.tag,
               at: crossing.at,
@@ -2512,8 +2790,9 @@ export class SemanticAnalyzer {
         const href = String(node.metadata?.href ?? '').trim()
         if (!href) return null
 
+        const src = ctx.sourceReader ?? ctx.source
         const scheme = href.match(URL_SCHEME_RE)?.[1]?.toLowerCase()
-        const range = hrefRange(node, ctx.source, href)
+        const range = hrefRange(node, src, href)
 
         if (scheme === undefined) {
           // No scheme at all. osu! resolves these against its own domain, so
@@ -2533,7 +2812,7 @@ export class SemanticAnalyzer {
               // When the address is the label (`[url]www.x[/url]`), prefixing
               // it would change the visible text: the scheme goes into an
               // attribute instead, `[url=https://www.x]www.x[/url]`.
-              data: missingProtocolEdit(node, ctx.source, range, href),
+              data: missingProtocolEdit(node, src, range, href),
               equivalenceKey: 'missing-url-protocol',
             },
           )
@@ -2570,8 +2849,9 @@ export class SemanticAnalyzer {
         // the `children.length` test above has already isolated the attribute
         // form. What is left to find is where the label would go: immediately
         // before the closing tag.
-        const name = openingTagName(node, ctx.source)
-        const closingName = name ? closingTagNameRange(node, ctx.source, name) : null
+        const src = ctx.sourceReader ?? ctx.source
+        const name = openingTagName(node, src)
+        const closingName = name ? closingTagNameRange(node, src, name) : null
         if (!closingName) return null
         const closing = closingName.start - 2
 
@@ -2612,7 +2892,7 @@ export class SemanticAnalyzer {
           'max-quote-depth',
           `Quotes are nested ${depth + 1} levels deep — osu! renders past ${MAX_QUOTE_DEPTH} as an unreadable stack`,
           'warning',
-          { nodeId: node.id, nodeKind: node.kind, range: openingTagRange(node, ctx.source) },
+          { nodeId: node.id, nodeKind: node.kind, range: openingTagRange(node, ctx.sourceReader ?? ctx.source) },
         )
       },
     })
@@ -2629,17 +2909,18 @@ export class SemanticAnalyzer {
       validate: (node, ctx) => {
         if (node.parent?.kind !== node.kind) return null
 
-        const name = openingTagName(node, ctx.source)
+        const src = ctx.sourceReader ?? ctx.source
+        const name = openingTagName(node, src)
         // Both ends or nothing: the provider unwraps only when it has the two
         // ranges, so half an unwrap can never leave an orphan closing tag.
         let openRange: { start: number; end: number } | null = null
         let closeRange: { start: number; end: number } | null = null
         if (name) {
-          const openEnd = ctx.source.indexOf(']', node.range.start)
+          const openEnd = src.indexOf(']', node.range.start)
           if (openEnd > 0 && openEnd < node.range.end) {
             openRange = { start: node.range.start, end: openEnd + 1 }
           }
-          const closing = closingTagNameRange(node, ctx.source, name)
+          const closing = closingTagNameRange(node, src, name)
           if (closing) {
             closeRange = { start: closing.start - 2, end: node.range.end }
           }
@@ -2743,9 +3024,10 @@ export class SemanticAnalyzer {
       kinds: ['color'],
       validate: (node, ctx) => {
         if (!node.text.includes('#$')) return null
+        const src = ctx.sourceReader ?? ctx.source
         const openEnd = node.innerStart > node.range.start ? node.innerStart : node.range.end
-        if (node.range.start < 0 || openEnd > ctx.source.length) return null
-        const openTag = ctx.source.slice(node.range.start, openEnd)
+        if (node.range.start < 0 || openEnd > src.length) return null
+        const openTag = src.slice(node.range.start, openEnd)
         const match = /=\s*(#)\$([a-zA-Z0-9_.-]+)/.exec(openTag)
         if (!match) return null
         const hashAt = node.range.start + match.index + match[0].indexOf('#')
@@ -2775,9 +3057,10 @@ export class SemanticAnalyzer {
       kinds: ['box'],
       validate: (node, ctx) => {
         if (node.text.startsWith('=')) return null
+        const src = ctx.sourceReader ?? ctx.source
         const openEnd = node.innerStart > node.range.start ? node.innerStart : node.range.start + 5
-        if (node.range.start < 0 || openEnd > ctx.source.length) return null
-        const openTag = ctx.source.slice(node.range.start, openEnd)
+        if (node.range.start < 0 || openEnd > src.length) return null
+        const openTag = src.slice(node.range.start, openEnd)
         if (openTag.includes('=')) return null
 
         // The provider replaces the opening tag with `[box=]`.
@@ -2832,7 +3115,8 @@ export class SemanticAnalyzer {
           if (expressible) return null // export silently splits it
         }
 
-        const name = openingTagName(node, ctx.source)
+        const src = ctx.sourceReader ?? ctx.source
+        const name = openingTagName(node, src)
         return createDiagnostic(
           'osu-unsupported-nesting',
           `[${name ?? node.kind}] inside another [${name ?? node.kind}] cannot be published to osu! — the inner tag would be swallowed as text`,
@@ -2840,7 +3124,7 @@ export class SemanticAnalyzer {
           {
             nodeId: node.id,
             nodeKind: node.kind,
-            range: openingTagRange(node, ctx.source),
+            range: openingTagRange(node, src),
           },
         )
       },

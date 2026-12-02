@@ -270,18 +270,7 @@ export function nodeKindToTag(kind: NodeKind): string | null {
 }
 
 // ─── Rendered kind — tags that produce inline or block HTML ──
-
-const RENDERED_AS_BLOCK = new Set<NodeKind>([
-  'notice', 'wnotice', 'spoilerbox', 'box', 'boxw', 'list', 'quote', 'code', 'svg',
-  'heading', 'center', 'right', 'left', 'align', 'imagemap', 'document',
-  'list_item', 'spacing', 'empty_line', 'paragraph',
-  'tables', 'table_row', 'gallery', 'columns', 'separator', 'scroll',    'container', 'profilecard', 'beatmap', 'progress', 'divider', 'score',
-  'composition', 'pane',
-])
-
-export function isBlockKind(kind: NodeKind): boolean {
-  return RENDERED_AS_BLOCK.has(kind)
-}
+export { isBlockKind } from '../Syntax/blockKinds'
 
 // ─── BBBlock Interface (mirror of existing parser's type) ──
 

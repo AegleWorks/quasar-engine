@@ -8,7 +8,7 @@
  * Plugins can register custom renderers for preview components.
  */
 
-import { RedNode } from '../Syntax/RedNode'
+import { RedNode, isRedTreeMutated } from '../Syntax/RedNode'
 import {
   nodeAttrValue,
   osuCssColor,
@@ -356,10 +356,14 @@ export class HTMLRenderer extends Visitor<string> {
   private semantic: OsuSemanticModel
   /** One model per document snapshot, by root green; dropped with the snapshot. */
   private readonly semanticBySnapshot = new WeakMap<object, OsuSemanticModel>()
+  /** Structural-sharing HTML cache for immutable `'group'` subtrees (Studio runs). */
+  private groupHtmlCache = new WeakMap<RedNode, string>()
+  private groupHtmlCacheIdMode = ''
 
   setTokens(tokens?: TokenSource): void {
     this.tokenResolver = toTokenResolver(tokens)
     this.options.tokens = tokens
+    this.groupHtmlCache = new WeakMap()
   }
 
   getTokenResolver(): TokenResolverFn | undefined {
@@ -1353,7 +1357,30 @@ export class HTMLRenderer extends Visitor<string> {
         // and already ended the line.
         if (this.semantic.isBareLineBreak(node)) return `<br${this.idAttr(node)}>`
         return `<div class="bb-empty-line"${this.idAttr(node)}><br></div>`
-      case 'group': return this.wrapInline('span', node, 'class="group"')
+      case 'group': {
+        if (
+          this.effectPaint === null &&
+          this.cutOpens.length === 0 &&
+          this.tokenResolver === undefined &&
+          this.osuLinkSwallow === '' &&
+          !this.options.textLeafIds &&
+          !this.options.mentionResolver &&
+          !this.options.timestampResolver &&
+          !isRedTreeMutated(node)
+        ) {
+          const mode = this.options.idMode ?? HTMLRenderer.idMode
+          if (mode !== this.groupHtmlCacheIdMode) {
+            this.groupHtmlCache = new WeakMap()
+            this.groupHtmlCacheIdMode = mode
+          }
+          const hit = this.groupHtmlCache.get(node)
+          if (hit !== undefined) return hit
+          const html = this.wrapInline('span', node, 'class="group"')
+          if (this.osuLinkSwallow === '') this.groupHtmlCache.set(node, html)
+          return html
+        }
+        return this.wrapInline('span', node, 'class="group"')
+      }
       // Un párrafo no tiene etiqueta propia en BBCode, pero sí necesita un
       // elemento: sin él, la prosa suelta entre bloques no es clicable —
       // `closest('[data-node-id]')` no encuentra nada y el clic se pierde.

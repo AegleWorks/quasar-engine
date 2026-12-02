@@ -44,7 +44,8 @@
  * Inspired by Roslyn's Green Tree and SwiftSyntax.
  */
 
-import { FNV_OFFSET, hashString, hashUint32 } from './hash'
+import { FNV_OFFSET, FNV_PRIME, hashString, hashUint32 } from './hash'
+import { isCountedBlockKind } from './blockKinds'
 import {
   SUM_TREE_THRESHOLD,
   buildGreenSumTree,
@@ -83,6 +84,258 @@ const NO_CHILDREN: readonly GreenNode[] = Object.freeze([])
 const FREEZE_CHILDREN =
   typeof process !== 'undefined' && process.env?.NODE_ENV !== 'production'
 
+/** Bitmask flags summarized across a `GreenNode` subtree in O(1). */
+export const GREEN_FLAG_HAS_CROSSING = 1
+/** Subtree may serialize differently from `source.slice(start, end)` in `BBCodeExporter`. */
+export const GREEN_FLAG_NON_CANONICAL_EXPORT = 2
+/** Subtree contains a `$` character (may expand a design token when `expandTokens` is active). */
+export const GREEN_FLAG_HAS_DOLLAR = 4
+/** Subtree contains a tag nested inside an ancestor of the same kind (osu! flattening may apply). */
+export const GREEN_FLAG_HAS_SAME_NAME_NEST = 8
+/** Subtree contains a newline character or line-break leaf (`spacing`/`empty_line`). */
+export const GREEN_FLAG_HAS_NEWLINE = 16
+/** Subtree contains a counted content block node that spans a newline (folding candidate). */
+export const GREEN_FLAG_HAS_MULTILINE_BLOCK = 32
+/** Subtree contains a heading symbol definition candidate. */
+export const GREEN_FLAG_HAS_SYMBOL = 64
+/** Subtree contains a `[url=#...]` fragment reference candidate. */
+export const GREEN_FLAG_HAS_FRAGMENT_URL = 128
+/** Subtree contains a `color` node. */
+export const GREEN_FLAG_HAS_COLOR = 256
+/** Subtree contains a parent with >= 3 direct `color` children (collapsible gradient candidate). */
+export const GREEN_FLAG_HAS_COLOR_RUN = 512
+/** Subtree contains an outline landmark (`heading`, `box`, `boxw`, `spoilerbox`, `quote`, `notice`, `imagemap`). */
+export const GREEN_FLAG_HAS_LANDMARK = 1024
+/** Subtree contains a node not guaranteed clean for built-in `SemanticAnalyzer` rules. */
+export const GREEN_FLAG_LINT_UNCLEAN = 2048
+/** Subtree contains an alignment wrapper (`center`, `left`, `right`). */
+export const GREEN_FLAG_HAS_ALIGN = 4096
+/** Subtree contains a `bold` node. */
+export const GREEN_FLAG_HAS_BOLD = 8192
+/** Subtree contains an `italic` node. */
+export const GREEN_FLAG_HAS_ITALIC = 16384
+/** Subtree contains an `underline` node. */
+export const GREEN_FLAG_HAS_UNDERLINE = 32768
+/** Subtree contains a `strikethrough` node. */
+export const GREEN_FLAG_HAS_STRIKE = 65536
+/** Subtree contains a `url` node. */
+export const GREEN_FLAG_HAS_URL = 131072
+/** Subtree contains a `notice` node. */
+export const GREEN_FLAG_HAS_NOTICE = 262144
+/** Subtree contains an `inline_code` node. */
+export const GREEN_FLAG_HAS_INLINE_CODE = 524288
+/** Export-related self bits preserved across structural edits. */
+export const GREEN_EXPORT_FLAGS_MASK =
+  GREEN_FLAG_NON_CANONICAL_EXPORT | GREEN_FLAG_HAS_DOLLAR | GREEN_FLAG_HAS_SAME_NAME_NEST
+
+/** Returns 1 if `kind` is an outline landmark (`heading`, `box`, `boxw`, `spoilerbox`, `quote`, `notice`, `imagemap`), else 0. */
+export function isLandmarkKind(kind: string): number {
+  switch (kind) {
+    case 'box':
+    case 'boxw':
+    case 'spoilerbox':
+    case 'quote':
+    case 'notice':
+    case 'heading':
+    case 'imagemap':
+      return 1
+    default:
+      return 0
+  }
+}
+
+function defaultSelfExportFlags(kind: string, text: string, ownWidth: number): number {
+  if (kind === 'text') return text.indexOf('$') !== -1 ? GREEN_FLAG_HAS_DOLLAR : 0
+  if (kind === 'spacing' || kind === 'empty_line') return ownWidth !== 1 ? GREEN_FLAG_NON_CANONICAL_EXPORT : 0
+  if (kind === 'document' || kind === 'paragraph') return 0
+  return text.indexOf('$') !== -1
+    ? GREEN_FLAG_NON_CANONICAL_EXPORT | GREEN_FLAG_HAS_DOLLAR
+    : GREEN_FLAG_NON_CANONICAL_EXPORT
+}
+
+function isAsciiString(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 0x7f) return false
+  }
+  return true
+}
+
+function isCleanUrlBody(children: readonly GreenNode[]): boolean {
+  let hasVisible = false
+  const walk = (kids: readonly GreenNode[]): boolean => {
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i]
+      if (c.sumTree !== null) return false
+      if (c.kind === 'text') {
+        const t = c.text
+        for (let j = 0; j < t.length; j++) {
+          const ch = t.charCodeAt(j)
+          if (ch > 0x7f) return false
+          if (ch > 32) hasVisible = true
+        }
+      } else {
+        if (c.text.length > 0 && !isAsciiString(c.text)) return false
+        if (!c.isLeaf && !walk(c.children)) return false
+      }
+    }
+    return true
+  }
+  return walk(children) && hasVisible
+}
+
+/**
+ * Derive structural monoid self-flags for a `GreenNode` in O(1) (except short
+ * `[url]` body ASCII checks). Shared by `GreenNode` construction and
+ * `greenEdit.ts` structural splices.
+ */
+export function computeStructuralSelfFlags(
+  kind: string,
+  text: string,
+  childCount: number,
+  childFlags: number,
+  directColors: number,
+  childrenOrNull: readonly GreenNode[] | null,
+): number {
+  if (kind === 'spacing' || kind === 'empty_line') return GREEN_FLAG_HAS_NEWLINE
+  if (kind === 'text') {
+    let f = 0
+    if (text.indexOf('\n') !== -1 || text.indexOf('\r') !== -1) f |= GREEN_FLAG_HAS_NEWLINE
+    if (text.length >= 3 && text.charCodeAt(0) === 0x5b && text.charCodeAt(text.length - 1) === 0x5d) {
+      f |= GREEN_FLAG_LINT_UNCLEAN
+    }
+    return f
+  }
+
+  let flags = 0
+  if (text.length > 0 && (text.indexOf('\n') !== -1 || text.indexOf('\r') !== -1)) {
+    flags |= GREEN_FLAG_HAS_NEWLINE
+  }
+  if (directColors >= 3) flags |= GREEN_FLAG_HAS_COLOR_RUN
+
+  switch (kind) {
+    case 'document':
+      flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'paragraph':
+      if (childCount === 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'box':
+      flags |= GREEN_FLAG_HAS_LANDMARK
+      if (childCount === 0 || text.length <= 1 || text.charCodeAt(0) !== 61) {
+        flags |= GREEN_FLAG_LINT_UNCLEAN
+      }
+      break
+    case 'boxw':
+    case 'spoilerbox':
+    case 'quote':
+    case 'imagemap':
+      flags |= GREEN_FLAG_HAS_LANDMARK | GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'heading':
+      flags |= GREEN_FLAG_HAS_SYMBOL | GREEN_FLAG_HAS_LANDMARK
+      if (childCount === 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'map':
+      flags |= GREEN_FLAG_HAS_SYMBOL | GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'color':
+      flags |= GREEN_FLAG_HAS_COLOR
+      if (childCount === 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'spoiler':
+      if (childCount === 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'bold':
+      flags |= GREEN_FLAG_HAS_BOLD
+      if (childCount === 0 || (childFlags & GREEN_FLAG_HAS_BOLD) !== 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'italic':
+      flags |= GREEN_FLAG_HAS_ITALIC
+      if (childCount === 0 || (childFlags & GREEN_FLAG_HAS_ITALIC) !== 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'underline':
+      flags |= GREEN_FLAG_HAS_UNDERLINE
+      if (childCount === 0 || (childFlags & GREEN_FLAG_HAS_UNDERLINE) !== 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'strikethrough':
+      flags |= GREEN_FLAG_HAS_STRIKE
+      if (childCount === 0 || (childFlags & GREEN_FLAG_HAS_STRIKE) !== 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'notice':
+      flags |= GREEN_FLAG_HAS_NOTICE | GREEN_FLAG_HAS_LANDMARK
+      if (childCount === 0 || (childFlags & GREEN_FLAG_HAS_NOTICE) !== 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'inline_code':
+      flags |= GREEN_FLAG_HAS_INLINE_CODE
+      if (childCount === 0 || (childFlags & GREEN_FLAG_HAS_INLINE_CODE) !== 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'center':
+    case 'left':
+    case 'right':
+      flags |= GREEN_FLAG_HAS_ALIGN
+      if (childCount === 0 || (childFlags & GREEN_FLAG_HAS_ALIGN) !== 0) flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+    case 'url':
+      flags |= GREEN_FLAG_HAS_URL
+      if (text.indexOf('#') !== -1) flags |= GREEN_FLAG_HAS_FRAGMENT_URL
+      if (
+        childCount === 0 ||
+        (childFlags & GREEN_FLAG_HAS_URL) !== 0 ||
+        childrenOrNull === null ||
+        !(text.startsWith('=https://') || text.startsWith('=http://')) ||
+        text.indexOf('[') !== -1 ||
+        text.indexOf('](') !== -1 ||
+        !isAsciiString(text) ||
+        !isCleanUrlBody(childrenOrNull)
+      ) {
+        flags |= GREEN_FLAG_LINT_UNCLEAN
+      }
+      break
+    default:
+      flags |= GREEN_FLAG_LINT_UNCLEAN
+      break
+  }
+
+  if (isCountedBlockKind(kind) === 1 && ((flags | childFlags) & GREEN_FLAG_HAS_NEWLINE) !== 0) {
+    flags |= GREEN_FLAG_HAS_MULTILINE_BLOCK
+  }
+  return flags
+}
+
+const sumHashCache = new WeakMap<GreenSumNode, { readonly h: number; readonly pow: number }>()
+
+/**
+ * Associative polynomial rolling hash over `GreenSumNode` in Z / 2^32 Z.
+ *
+ * Produces the exact same 32-bit sequence hash as folding `children` left-to-right
+ * with `seq = (Math.imul(seq, FNV_PRIME) + child._hash) >>> 0`, independent of
+ * B-Tree leaf/branch splits or merges, while recomputing only O(log N) changed
+ * path nodes after structural edits.
+ */
+function hashGreenSumTree(tree: GreenSumNode): { readonly h: number; readonly pow: number } {
+  const cached = sumHashCache.get(tree)
+  if (cached !== undefined) return cached
+  let h = 0
+  let pow = 1
+  if ('items' in tree) {
+    const items = tree.items
+    for (let i = 0; i < items.length; i++) {
+      h = (Math.imul(h, FNV_PRIME) + items[i]._hash) >>> 0
+      pow = Math.imul(pow, FNV_PRIME) >>> 0
+    }
+  } else {
+    const kids = tree.children
+    for (let i = 0; i < kids.length; i++) {
+      const sub = hashGreenSumTree(kids[i])
+      h = (Math.imul(h, sub.pow) + sub.h) >>> 0
+      pow = Math.imul(pow, sub.pow) >>> 0
+    }
+  }
+  const entry = { h, pow }
+  sumHashCache.set(tree, entry)
+  return entry
+}
+
 // ─── Green Node ────────────────────────────────────────────────
 
 export class GreenNode {
@@ -98,6 +351,31 @@ export class GreenNode {
   readonly width: number
   /** Whether this is a leaf (token) or internal node */
   readonly isLeaf: boolean
+  /**
+   * Total number of content block nodes in this subtree (self + descendants),
+   * excluding `document`, `empty_line`, and `spacing`.
+   *
+   * Maintained as an O(1) monoid summary alongside `width` (and propagated
+   * through `ChildSumTree` in O(log N) on edits), avoiding O(N) full-tree walks
+   * to count blocks on multi-MB documents.
+   *
+   * `declare` avoids per-instance `Object.defineProperty` overhead under ES2022.
+   */
+  declare readonly blockCount: number
+  /**
+   * Total number of `GreenNode` instances in this subtree (self + descendants).
+   * Maintained as an O(1) monoid summary alongside `width` and `blockCount`.
+   */
+  declare readonly nodeCount: number
+  /**
+   * Total number of outline landmark nodes in this subtree (self + descendants).
+   * Maintained as an O(1) monoid summary so `OutlinePanel` can open lazily in O(1).
+   */
+  declare readonly landmarkCount: number
+  /**
+   * Bitwise OR summary of structural syntax flags across this subtree.
+   */
+  declare readonly syntaxFlags: number
 
   /**
    * Characters this node owns BEFORE its first child — its opening delimiter.
@@ -151,17 +429,62 @@ export class GreenNode {
     adoptExact: boolean = false,
     chunkOffsets: Float64Array | null = null,
     sumTree: GreenSumNode | null = null,
+    innerBlockCount: number = -1,
+    selfSyntaxFlags: number = -1,
+    takeOwnership: boolean = false,
   ) {
     this.kind = kind
     this.text = text
     this.leadingWidth = leadingWidth
     this.trailingWidth = trailingWidth
 
+    // Monomorphic fast-path for plain `text` leaves (~60% of all parsed nodes):
+    // skips SumTree checks, child loops, block/landmark lookups, and switch dispatch.
+    if (children === NO_CHILDREN && sumTree === null && leadingWidth === 0 && trailingWidth === 0 && kind === 'text') {
+      this._sumTree = null
+      this._childrenArr = NO_CHILDREN
+      this.isLeaf = true
+      this.width = ownWidth
+      this.blockCount = 0
+      this.nodeCount = 1
+      this.landmarkCount = 0
+      let flags = 0
+      if (text.indexOf('$') !== -1) flags |= GREEN_FLAG_HAS_DOLLAR
+      if (text.indexOf('\n') !== -1 || text.indexOf('\r') !== -1) flags |= GREEN_FLAG_HAS_NEWLINE
+      if (text.length >= 3 && text.charCodeAt(0) === 91 && text.charCodeAt(text.length - 1) === 93) {
+        flags |= GREEN_FLAG_LINT_UNCLEAN
+      }
+      this.syntaxFlags = flags
+      this._hashCache = -1
+      this._chunkOffsets = null
+      return
+    }
+
+    const selfBlocks = isCountedBlockKind(kind)
+    const selfLandmarks = isLandmarkKind(kind)
+
     if (sumTree !== null) {
       this._sumTree = sumTree
       this._childrenArr = null
       this.isLeaf = sumTree.count === 0
       this.width = leadingWidth + sumTree.width + trailingWidth
+      this.blockCount = selfBlocks + sumTree.blockCount
+      this.nodeCount = 1 + sumTree.nodeCount
+      this.landmarkCount = selfLandmarks + sumTree.landmarkCount
+      if (selfSyntaxFlags >= 0) {
+        this.syntaxFlags = selfSyntaxFlags | sumTree.syntaxFlags
+      } else {
+        let selfFlags =
+          defaultSelfExportFlags(kind, text, sumTree.width) |
+          computeStructuralSelfFlags(kind, text, sumTree.count, sumTree.syntaxFlags, sumTree.directColors, null)
+        if (trailingWidth > 0 && sumTree.count > 0) {
+          const last = greenSumAt(sumTree, sumTree.count - 1)
+          if (last !== undefined && last.leadingWidth > 0 && last.trailingWidth === 0) {
+            selfFlags |= GREEN_FLAG_HAS_CROSSING
+          }
+        }
+        this.syntaxFlags = selfFlags | sumTree.syntaxFlags
+      }
       this._hashCache = -1
       this._chunkOffsets = null
       return
@@ -174,6 +497,21 @@ export class GreenNode {
       this._childrenArr = null
       this.isLeaf = false
       this.width = leadingWidth + tree.width + trailingWidth
+      this.blockCount = selfBlocks + tree.blockCount
+      this.nodeCount = 1 + tree.nodeCount
+      this.landmarkCount = selfLandmarks + tree.landmarkCount
+      let selfFlags =
+        (selfSyntaxFlags >= 0
+          ? (selfSyntaxFlags & GREEN_EXPORT_FLAGS_MASK)
+          : defaultSelfExportFlags(kind, text, tree.width)) |
+        computeStructuralSelfFlags(kind, text, tree.count, tree.syntaxFlags, tree.directColors, null)
+      if (trailingWidth > 0) {
+        const last = children[count - 1]
+        if (last.leadingWidth > 0 && last.trailingWidth === 0) {
+          selfFlags |= GREEN_FLAG_HAS_CROSSING
+        }
+      }
+      this.syntaxFlags = selfFlags | tree.syntaxFlags
       this._hashCache = -1
       this._chunkOffsets = null
       return
@@ -183,7 +521,7 @@ export class GreenNode {
     this._childrenArr =
       count === 0
         ? NO_CHILDREN
-        : adoptExact
+        : adoptExact || takeOwnership
           ? (FREEZE_CHILDREN ? Object.freeze(children) : children)
           : FREEZE_CHILDREN
             ? Object.freeze([...children])
@@ -191,11 +529,59 @@ export class GreenNode {
     this.isLeaf = count === 0
 
     let inner = ownWidth
+    let blocks = innerBlockCount >= 0 ? innerBlockCount : 0
+    let nodes = 1
+    let landmarks = selfLandmarks
+    let directColors = 0
+    let childFlags = 0
     if (count > 0 && !adoptExact) {
       inner = 0
-      for (let i = 0; i < count; i++) inner += children[i].width
+      blocks = 0
+      for (let i = 0; i < count; i++) {
+        const child = children[i]
+        inner += child.width
+        blocks += child.blockCount
+        nodes += child.nodeCount
+        landmarks += child.landmarkCount
+        if (child.kind === 'color' && directColors < 3) directColors++
+        childFlags |= child.syntaxFlags
+      }
+    } else if (count > 0) {
+      if (innerBlockCount < 0) {
+        for (let i = 0; i < count; i++) {
+          const child = children[i]
+          blocks += child.blockCount
+          nodes += child.nodeCount
+          landmarks += child.landmarkCount
+          if (child.kind === 'color' && directColors < 3) directColors++
+          childFlags |= child.syntaxFlags
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const child = children[i]
+          nodes += child.nodeCount
+          landmarks += child.landmarkCount
+          if (child.kind === 'color' && directColors < 3) directColors++
+          childFlags |= child.syntaxFlags
+        }
+      }
+    }
+    let selfFlags =
+      (selfSyntaxFlags >= 0
+        ? (selfSyntaxFlags & GREEN_EXPORT_FLAGS_MASK)
+        : defaultSelfExportFlags(kind, text, inner)) |
+      computeStructuralSelfFlags(kind, text, count, childFlags, directColors, children)
+    if (trailingWidth > 0 && count > 0) {
+      const last = children[count - 1]
+      if (last.leadingWidth > 0 && last.trailingWidth === 0) {
+        selfFlags |= GREEN_FLAG_HAS_CROSSING
+      }
     }
     this.width = leadingWidth + inner + trailingWidth
+    this.blockCount = selfBlocks + blocks
+    this.nodeCount = nodes
+    this.landmarkCount = landmarks
+    this.syntaxFlags = selfFlags | childFlags
 
     // -1 is the "not yet computed" sentinel: `_hash` is always `>>> 0`, so it
     // can never legitimately be negative.
@@ -210,8 +596,9 @@ export class GreenNode {
     sumTree: GreenSumNode,
     leadingWidth: number = 0,
     trailingWidth: number = 0,
+    selfSyntaxFlags: number = -1,
   ): GreenNode {
-    return new GreenNode(kind, text, NO_CHILDREN as GreenNode[], leadingWidth, trailingWidth, 0, false, null, sumTree)
+    return new GreenNode(kind, text, NO_CHILDREN as GreenNode[], leadingWidth, trailingWidth, 0, false, null, sumTree, -1, selfSyntaxFlags)
   }
 
   /** Persistent SumTree backing this node when wide, or null. */
@@ -254,9 +641,17 @@ export class GreenNode {
       h = hashUint32(h, this.width)
       h = hashUint32(h, this.leadingWidth)
       h = hashUint32(h, this.trailingWidth)
-      h = hashUint32(h, this.children.length)
-      for (const child of this.children as GreenNode[]) {
-        h = hashUint32(h, child._hash)
+      if (this._sumTree !== null) {
+        h = hashUint32(h, this._sumTree.count)
+        h = hashUint32(h, hashGreenSumTree(this._sumTree).h)
+      } else {
+        const kids = this._childrenArr!
+        h = hashUint32(h, kids.length)
+        let seq = 0
+        for (let i = 0; i < kids.length; i++) {
+          seq = (Math.imul(seq, FNV_PRIME) + kids[i]._hash) >>> 0
+        }
+        h = hashUint32(h, seq)
       }
       this._hashCache = h
     }
@@ -464,8 +859,26 @@ export function greenNode(
   leadingWidth: number = 0,
   trailingWidth: number = 0,
   ownWidth: number = 0,
+  selfSyntaxFlags: number = -1,
 ): GreenNode {
-  return new GreenNode(kind, text, children, leadingWidth, trailingWidth, ownWidth)
+  return new GreenNode(kind, text, children, leadingWidth, trailingWidth, ownWidth, false, null, null, -1, selfSyntaxFlags)
+}
+
+/**
+ * Internal parser fast-path: identical to `greenNode`, but takes ownership of
+ * a freshly allocated `children` array that will never be mutated again,
+ * avoiding a redundant `[...children]` clone per parsed element.
+ */
+export function greenNodeOwned(
+  kind: string,
+  text: string,
+  children: GreenNode[],
+  leadingWidth: number = 0,
+  trailingWidth: number = 0,
+  ownWidth: number = 0,
+  selfSyntaxFlags: number = -1,
+): GreenNode {
+  return new GreenNode(kind, text, children, leadingWidth, trailingWidth, ownWidth, false, null, null, -1, selfSyntaxFlags, true)
 }
 
 /**
@@ -493,11 +906,30 @@ export function childOffsets(node: GreenNode, start: number): number[] {
 }
 
 /**
+ * Shared immutable singletons for the four universal newline leaves (`\n` and `\r\n`
+ * spacing/empty_line). GreenNodes carry no position or identity, so reusing these
+ * eliminates ~400k+ object allocations on a 12M-char document.
+ */
+const SINGLETON_SPACING_1 = new GreenNode('spacing', '', NO_CHILDREN as GreenNode[], 0, 0, 1)
+const SINGLETON_SPACING_2 = new GreenNode('spacing', '', NO_CHILDREN as GreenNode[], 0, 0, 2)
+const SINGLETON_EMPTY_1 = new GreenNode('empty_line', '', NO_CHILDREN as GreenNode[], 0, 0, 1)
+const SINGLETON_EMPTY_2 = new GreenNode('empty_line', '', NO_CHILDREN as GreenNode[], 0, 0, 2)
+
+/**
  * Build a token. `width` defaults to the text's own length, which is right for
  * every leaf whose text IS its source (`text` nodes). Leaves whose `text` holds
  * something else — `spacing` and `empty_line` carry `''` but occupy 1-2
  * characters, element nodes carry their attributes — must pass it.
  */
 export function greenLeaf(kind: string, text: string, width: number = text.length): GreenNode {
+  if (text.length === 0) {
+    if (kind === 'spacing') {
+      if (width === 1) return SINGLETON_SPACING_1
+      if (width === 2) return SINGLETON_SPACING_2
+    } else if (kind === 'empty_line') {
+      if (width === 1) return SINGLETON_EMPTY_1
+      if (width === 2) return SINGLETON_EMPTY_2
+    }
+  }
   return new GreenNode(kind, text, NO_CHILDREN as GreenNode[], 0, 0, width)
 }

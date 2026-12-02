@@ -7,7 +7,18 @@ interface Piece<T> {
   shift: number
 }
 
-const MAX_PIECES = 24
+const MAX_PIECES = 32
+
+function pushPiece<T>(target: Piece<T>[], piece: Piece<T>): void {
+  if (piece.to <= piece.from) return
+  const prev = target.length > 0 ? target[target.length - 1] : null
+  // Coalesce contiguous slices of the same backing array with identical shift in O(1).
+  if (prev && prev.points === piece.points && prev.to === piece.from && prev.shift === piece.shift) {
+    target[target.length - 1] = { points: prev.points, from: prev.from, to: piece.to, shift: prev.shift }
+    return
+  }
+  target.push(piece)
+}
 
 function pointAt<T extends { offset: number }>(piece: Piece<T>, index: number): T {
   const point = piece.points[index]
@@ -66,9 +77,9 @@ export class ParseCheckpoints<T extends { offset: number } = RootParseCheckpoint
         const bias = piece.shift + shift
         if (piece.points.length >= 1024 && (right - left) * 16 < piece.points.length) {
           const points = piece.points.slice(left, right)
-          target.push({ points, from: 0, to: points.length, shift: bias })
+          pushPiece(target, { points, from: 0, to: points.length, shift: bias })
         } else {
-          target.push({ points: piece.points, from: left, to: right, shift: bias })
+          pushPiece(target, { points: piece.points, from: left, to: right, shift: bias })
         }
       }
       index += piece.to - piece.from
@@ -79,14 +90,29 @@ export class ParseCheckpoints<T extends { offset: number } = RootParseCheckpoint
   replace(from: number, to: number, inserted: readonly T[], delta: number): ParseCheckpoints<T> {
     const pieces: Piece<T>[] = []
     this.appendRange(pieces, 0, from, 0)
-    if (inserted.length) pieces.push({ points: inserted, from: 0, to: inserted.length, shift: 0 })
+    if (inserted.length) pushPiece(pieces, { points: inserted, from: 0, to: inserted.length, shift: 0 })
     this.appendRange(pieces, to, this.count, delta)
-    if (pieces.length <= MAX_PIECES) return new ParseCheckpoints(pieces, this.registryVersion)
 
-    const points: T[] = []
-    for (const piece of pieces) {
-      for (let i = piece.from; i < piece.to; i++) points.push(pointAt(piece, i))
+    // Compact locally by merging the smallest adjacent pair instead of
+    // flattening the entire document's checkpoint table (O(small) vs O(N)).
+    while (pieces.length > MAX_PIECES) {
+      let bestIdx = 0
+      let bestSize = Infinity
+      for (let i = 0; i < pieces.length - 1; i++) {
+        const size = (pieces[i].to - pieces[i].from) + (pieces[i + 1].to - pieces[i + 1].from)
+        if (size < bestSize) {
+          bestSize = size
+          bestIdx = i
+        }
+      }
+      const a = pieces[bestIdx]
+      const b = pieces[bestIdx + 1]
+      const merged = new Array<T>(bestSize)
+      let w = 0
+      for (let i = a.from; i < a.to; i++) merged[w++] = pointAt(a, i)
+      for (let i = b.from; i < b.to; i++) merged[w++] = pointAt(b, i)
+      pieces.splice(bestIdx, 2, { points: merged, from: 0, to: merged.length, shift: 0 })
     }
-    return ParseCheckpoints.from(points, this.registryVersion)
+    return new ParseCheckpoints(pieces, this.registryVersion)
   }
 }

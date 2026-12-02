@@ -1,7 +1,9 @@
+import { blockBoundaryKind } from '../BBCode/BlockBoundaries'
 import { copyFrame, frameIndex, isNeutralTag, rememberDeferredFrameSpine, rememberFrame, rememberFrameIndex, type FrameResume } from '../BBCode/FrameCheckpoints'
 import { breaksParagraph, MAX_NESTING_DEPTH } from '../BBCode/Parser'
 import type { SourceReader } from '../Source/EditedText'
-import { GreenNode, greenLeaf } from '../Syntax/GreenNode'
+import { GreenNode, GREEN_FLAG_HAS_CROSSING, greenLeaf, isLandmarkKind } from '../Syntax/GreenNode'
+import { isCountedBlockKind } from '../Syntax/blockKinds'
 import { spliceGreen, withChildrenSpliced, type SpineStep } from '../Syntax/greenEdit'
 import { recordExactGreenSplice, type BlockSplice } from './BlockSplice'
 import type { TextChange } from './ChangeTracker'
@@ -172,7 +174,7 @@ function spliceQuoteCloseRun(
   const trailing = closed > 0 ? QUOTE_CLOSE.length : 0
   body = body.sumTree
     ? GreenNode.fromSumTree(body.kind, body.text, body.sumTree, body.leadingWidth, trailing)
-    : new GreenNode(body.kind, body.text, [...body.children], body.leadingWidth, trailing, body.innerWidth, true)
+    : new GreenNode(body.kind, body.text, [...body.children], body.leadingWidth, trailing, body.innerWidth, true, null, null, body.blockCount - isCountedBlockKind(body.kind))
   if (difference === 0) recordExactGreenSplice(body, node, direct)
 
   // Overflow differs after the splice. Retain proven checkpoints through
@@ -190,11 +192,19 @@ function spliceQuoteCloseRun(
     const nested = spine.length - at - 1
     const childWidth = body.width + nested * QUOTE_OPEN.length +
       Math.min(nested, Math.max(0, closed - 1)) * QUOTE_CLOSE.length
+    const childBlockCount = body.blockCount + nested
+    const childNodeCount = body.nodeCount + nested
+    const childLandmarkCount = body.landmarkCount + nested
+    const childFlags = body.syntaxFlags | (closed > 0 && nested > 0 ? GREEN_FLAG_HAS_CROSSING : 0)
+    const trailing = at !== 0 && nested + 1 < closed ? QUOTE_CLOSE.length : 0
+    const childBk = blockBoundaryKind(at + 1 < spine.length ? spine[at + 1].node.kind : body.kind)
     let items: GreenNode[] | undefined
     const projected = GreenNode.fromSumTree(original.kind, original.text, {
       height: 0, count: 1, width: childWidth, lineBreaks: -1,
+      blockCount: childBlockCount, nodeCount: childNodeCount, landmarkCount: childLandmarkCount, directColors: 0, syntaxFlags: childFlags,
+      firstBoundary: childBk, lastBoundary: childBk, boundaries: 0,
       get items() { return items ??= [project(at + 1)] },
-    }, original.leadingWidth, at !== 0 && nested + 1 < closed ? QUOTE_CLOSE.length : 0)
+    }, original.leadingWidth, trailing, (original.syntaxFlags & ~GREEN_FLAG_HAS_CROSSING) | (trailing > 0 && nested > 0 ? GREEN_FLAG_HAS_CROSSING : 0))
     rememberFrame(projected, at === 0 ? '' : 'quote')
     rememberDeferredFrameSpine(projected)
     return projected
@@ -238,7 +248,7 @@ function recordFrameChild(previous: GreenNode, next: GreenNode, index: number, d
 function finishFrameEdit(window: FrameWindow, updated: GreenNode, direct: ChildSplice, delta: number, span: SourceSpan): FrameEdit {
   const { spine, unary, node: parent } = window
   const project = unary && direct.oldTo - direct.from < parent.childCount
-  const green = project ? projectUnarySpine(spine, updated, unary.originalWidth)
+  const green = project ? projectUnarySpine(spine, updated, unary.originalWidth, parent.blockCount, parent.nodeCount, parent.landmarkCount)
     : spliceGreen(spine, updated, (old, next, index) => recordFrameChild(old, next, index, delta))
   if (project) hotFrames.set(green, { ...window, node: updated })
   const top = spine[0]?.index
@@ -254,19 +264,36 @@ function finishFrameEdit(window: FrameWindow, updated: GreenNode, direct: ChildS
 }
 
 /** A single-child chain can supply its new widths without building any child wrappers. */
-function projectUnarySpine(spine: readonly SpineStep[], body: GreenNode, originalWidth: number): GreenNode {
+function projectUnarySpine(
+  spine: readonly SpineStep[],
+  body: GreenNode,
+  originalWidth: number,
+  originalBodyBlocks: number,
+  originalBodyNodes: number,
+  originalBodyLandmarks: number,
+): GreenNode {
   const delta = body.width - originalWidth
+  const blockDelta = body.blockCount - originalBodyBlocks
+  const nodeDelta = body.nodeCount - originalBodyNodes
+  const landmarkDelta = body.landmarkCount - originalBodyLandmarks
   const at = (index: number): GreenNode => {
     if (index === spine.length) return body
     const original = spine[index].node
     const child = index + 1 < spine.length ? spine[index + 1].node : body
     const lineBreaks = child.kind === 'spacing' || child.kind === 'empty_line' ? 1
       : child.kind === 'paragraph' || child.kind === 'text' ? 0 : -1
+    const innerBlocks = Math.max(0, (original.blockCount - isCountedBlockKind(original.kind)) + blockDelta)
+    const innerNodes = Math.max(1, (original.nodeCount - 1) + nodeDelta)
+    const innerLandmarks = Math.max(0, (original.landmarkCount - isLandmarkKind(original.kind)) + landmarkDelta)
+    const childFlags = original.syntaxFlags | body.syntaxFlags
+    const childBk = blockBoundaryKind(child.kind)
     let items: GreenNode[] | undefined
     const projected = GreenNode.fromSumTree(original.kind, original.text, {
       height: 0, count: 1, width: original.innerWidth + delta, lineBreaks,
+      blockCount: innerBlocks, nodeCount: innerNodes, landmarkCount: innerLandmarks, directColors: child.kind === 'color' ? 1 : 0, syntaxFlags: childFlags,
+      firstBoundary: childBk, lastBoundary: childBk, boundaries: 0,
       get items() { return items ??= [at(index + 1)] },
-    }, original.leadingWidth, original.trailingWidth)
+    }, original.leadingWidth, original.trailingWidth, original.syntaxFlags)
     copyFrame(original, projected, 0, original.innerWidth, delta)
     rememberDeferredFrameSpine(projected)
     return projected

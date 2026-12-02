@@ -1,4 +1,11 @@
-import { RedNode } from '../Syntax/RedNode'
+import { RedNode, isRedTreeMutated } from '../Syntax/RedNode'
+import {
+  GREEN_FLAG_HAS_CROSSING,
+  GREEN_FLAG_LINT_UNCLEAN,
+  GREEN_FLAG_NON_CANONICAL_EXPORT,
+  type GreenNode,
+} from '../Syntax/GreenNode'
+import type { GreenSumNode } from '../Syntax/ChildSumTree'
 import { isUnclosedTag, openingTagName } from '../Semantic/SemanticAnalyzer'
 import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
 
@@ -78,12 +85,15 @@ export function repairNesting(source: string, root: RedNode | null): NestingRepa
   return result
 }
 
+const REPAIR_CANDIDATE_MASK =
+  GREEN_FLAG_LINT_UNCLEAN | GREEN_FLAG_NON_CANONICAL_EXPORT | GREEN_FLAG_HAS_CROSSING
+
 function computeNestingRepair(source: string, root: RedNode | null): NestingRepair {
   const orphans: OrphanCloser[] = []
   const unclosed: UnclosedOpener[] = []
 
   if (root) {
-    root.walk((node: RedNode) => {
+    const inspect = (node: RedNode): void => {
       if (node.kind === 'discarded_tag') {
         const match = CLOSING_TAG.exec(node.text)
         if (match) {
@@ -110,7 +120,50 @@ function computeNestingRepair(source: string, root: RedNode | null): NestingRepa
         const tag = openingTagName(node, source)
         if (tag) unclosed.push({ tag, at: node.range.end })
       }
-    })
+    }
+
+    if (!isRedTreeMutated(root)) {
+      const walkPruned = (node: RedNode): void => {
+        inspect(node)
+        const green: GreenNode = node.green
+        const sumTree = green.sumTree
+        if (sumTree !== null) {
+          if ((sumTree.syntaxFlags & REPAIR_CANDIDATE_MASK) === 0) return
+          const visitSum = (tree: GreenSumNode, baseIdx: number): void => {
+            if ((tree.syntaxFlags & REPAIR_CANDIDATE_MASK) === 0) return
+            if ('items' in tree) {
+              const items = tree.items
+              for (let i = 0; i < items.length; i++) {
+                if ((items[i].syntaxFlags & REPAIR_CANDIDATE_MASK) !== 0) {
+                  const child = node.childAt(baseIdx + i)
+                  if (child !== undefined) walkPruned(child)
+                }
+              }
+              return
+            }
+            const kids = tree.children
+            let idx = baseIdx
+            for (let i = 0; i < kids.length; i++) {
+              const c = kids[i]
+              if ((c.syntaxFlags & REPAIR_CANDIDATE_MASK) !== 0) visitSum(c, idx)
+              idx += c.count
+            }
+          }
+          visitSum(sumTree, 0)
+          return
+        }
+        const gKids = green.children
+        for (let i = 0; i < gKids.length; i++) {
+          if ((gKids[i].syntaxFlags & REPAIR_CANDIDATE_MASK) !== 0) {
+            const child = node.childAt(i)
+            if (child !== undefined) walkPruned(child)
+          }
+        }
+      }
+      walkPruned(root)
+    } else {
+      root.walk(inspect)
+    }
   }
 
   const edits: SurgicalEdit[] = [

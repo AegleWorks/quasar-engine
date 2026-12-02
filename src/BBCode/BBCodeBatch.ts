@@ -62,7 +62,7 @@ function compileToRed(source: string, options: BBCodeRenderOptions, registry: Ta
   const pairing = options.pairing ?? 'quasar'
   const extraTags = registry.customTags() ?? undefined
   const tokens: BBCodeToken[] | ReturnType<typeof createBBCodeScanner> =
-    createBBCodeScanner(effectiveSource, { pairing })
+    createBBCodeScanner(effectiveSource, { pairing, reuseToken: pairing !== 'osu' })
 
   const green = parseTokensToGreen(tokens, effectiveSource, {
     strictMode: options.strictMode ?? false,

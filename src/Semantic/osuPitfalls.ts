@@ -242,8 +242,10 @@ export function osuPitfallValidators(analyzer: { dialect: BBCodeDialect }): Vali
       severity: 'error',
       kinds: ['url', 'image', 'imagemap'],
       validate: (node, ctx) => {
-        if (!hasNonAscii(ctx.source, node.range.start, node.range.end)) return null
-        const edits = styledUrls(ctx.source.slice(node.range.start, node.range.end), node.range.start)
+        const start = node.innerStart - node.green.leadingWidth
+        const end = start + node.green.width
+        if (!hasNonAscii(ctx.source, start, end)) return null
+        const edits = styledUrls(ctx.source.slice(start, end), start)
         if (edits.length === 0) return null
         return createDiagnostic(
           'unicode-url',
@@ -320,12 +322,15 @@ export function osuPitfallValidators(analyzer: { dialect: BBCodeDialect }): Vali
       kinds: ['color'],
       neighbours: runNeighbours,
       validate: (node, ctx) => {
+        const parent = node.parent
+        if (parent === null || parent.childCount < 4) return null
         // The run as far as the verdict reads it: two members each way. The
         // whole run is at least four long exactly when there is a neighbour on
         // both sides and a second one on at least one of them.
         const before = runSide(node, -1, 2)
+        if (before.length === 0) return null
         const after = runSide(node, 1, 2)
-        if (before.length === 0 || after.length === 0 || before.length + after.length < 3) return null
+        if (after.length === 0 || before.length + after.length < 3) return null
 
         // `runSide` returns nearest first, so the verdict can index the four
         // neighbours directly. It used to build a reversed five-node run and

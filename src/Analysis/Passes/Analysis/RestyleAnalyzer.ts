@@ -32,14 +32,16 @@
 
 import type { AnalyzerPass } from '../../Contracts/Pass'
 import type { PipelineContext } from '../../Contracts/PipelineContext'
-import { ContributionKind, type Contribution } from '../../Contracts/Contribution'
+import { ContributionKind, type Contribution, type SemanticContribution } from '../../Contracts/Contribution'
 import type { GreenNode } from '../../../Syntax/GreenNode'
 import { childOffsets } from '../../../Syntax/GreenNode'
+import type { GreenSumLeaf, GreenSumNode } from '../../../Syntax/ChildSumTree'
+import type { SourceReader } from '../../../Source/EditedText'
 import { parseBBCode } from '../../../BBCode/Parser'
-import { colorUsageContributionAt } from './ColorUsageAnalyzer'
-import { GradientAnalyzer } from './GradientAnalyzer'
-import { canonicalStopHex, gradientTagContributionAt } from './GradientTagAnalyzer'
-import { scanSymbolText } from './SymbolAnalyzer'
+import { colorUsageContributionAt, type ColorUsageModel } from './ColorUsageAnalyzer'
+import { GradientAnalyzer, type GradientModel } from './GradientAnalyzer'
+import { canonicalStopHex, gradientTagContributionAt, type GradientTagModel } from './GradientTagAnalyzer'
+import { scanSymbolText, type SymbolRunModel } from './SymbolAnalyzer'
 
 /**
  * Node kinds whose content is literal text, never markup or decoration.
@@ -69,6 +71,94 @@ function countColorChildren(children: readonly GreenNode[]): number {
   return count
 }
 
+const BOX_ACCENT_RE = /:(#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{3})$/
+
+/**
+ * Structural-sharing cache of relative contributions per immutable `GreenSumLeaf`.
+ *
+ * Each entry holds contributions computed with the leaf starting at offset `0`.
+ * On an incremental edit to one box in a multi-MB document, 99.9%+ of leaves
+ * are reused by reference and shifted in O(K) integer additions — skipping all
+ * color/gradient/symbol detection and box-title scanning on untouched subtrees.
+ */
+const leafRestyleCache = new WeakMap<GreenSumLeaf, readonly Contribution[]>()
+
+function shiftContribution(c: Contribution, delta: number): Contribution {
+  if (delta === 0) return c
+  if (c.kind !== ContributionKind.Semantic) return c
+  const sc = c as SemanticContribution
+  const range = { start: sc.range.start + delta, end: sc.range.end + delta }
+  const label = sc.label
+  const rawModel = sc.metadata.model
+  if (label === 'Color') {
+    const m = rawModel as ColorUsageModel
+    return {
+      ...sc,
+      range,
+      metadata: { ...sc.metadata, model: { hex: m.hex, openStart: m.openStart + delta, openEnd: m.openEnd + delta } },
+    }
+  }
+  if (label === 'Gradient') {
+    const m = rawModel as GradientModel
+    return {
+      ...sc,
+      range,
+      metadata: { ...sc.metadata, model: { ...m, rangeStart: m.rangeStart + delta, rangeEnd: m.rangeEnd + delta } },
+    }
+  }
+  if (label === 'BoxAccent') {
+    const m = rawModel as BoxAccentModel
+    return {
+      ...sc,
+      range,
+      metadata: { ...sc.metadata, model: { hex: m.hex, start: m.start + delta, end: m.end + delta } },
+    }
+  }
+  if (label === 'Symbol' || label === 'Separator') {
+    const m = rawModel as SymbolRunModel
+    const rawGlyphs = m.glyphs
+    const len = rawGlyphs.length
+    const glyphs = new Array(len)
+    for (let i = 0; i < len; i++) {
+      const g = rawGlyphs[i]
+      glyphs[i] = { char: g.char, codePoint: g.codePoint, block: g.block, start: g.start + delta, end: g.end + delta }
+    }
+    return {
+      ...sc,
+      range,
+      metadata: { ...sc.metadata, model: { ...m, glyphs } },
+    }
+  }
+  if (label === 'GradientTag') {
+    const m = rawModel as GradientTagModel
+    const stops = m.stops.map(s => ({ ...s, start: s.start + delta, end: s.end + delta }))
+    return {
+      ...sc,
+      range,
+      metadata: {
+        ...sc.metadata,
+        model: {
+          attribute: m.attribute,
+          attributeStart: m.attributeStart + delta,
+          attributeEnd: m.attributeEnd + delta,
+          stops,
+        },
+      },
+    }
+  }
+  return { ...sc, range }
+}
+
+/**
+ * Slice-view adapter over `SourceReader` shifted by `baseOffset` so a cached
+ * `GreenSumLeaf` can be analysed relative to offset 0 while reading bytes from
+ * its exact position in the full document.
+ */
+function shiftedReader(source: SourceReader, baseOffset: number, width: number): SourceReader {
+  if (baseOffset === 0) return source
+  return source.slice(baseOffset, baseOffset + width)
+}
+
 export class RestyleAnalyzer implements AnalyzerPass {
   readonly id = 'restyle'
 
@@ -77,22 +167,51 @@ export class RestyleAnalyzer implements AnalyzerPass {
 
   /**
    * @param source — the exact text the analysed tree was parsed from. Needed
-   * only by the native `[gradient]` scan, whose stop offsets are source bytes
-   * rather than tree widths.
+   * only by the native `[gradient]` and box-title scans, whose offsets are
+   * source bytes rather than tree widths.
    */
-  constructor(private readonly source: string) {}
+  constructor(private readonly source: SourceReader) {}
 
   run(tree: GreenNode, _context: PipelineContext): Contribution[] {
     const contributions: Contribution[] = []
-    this.walk(tree, contributions, 0)
+    this.walk(tree, contributions, 0, this.source)
     return contributions
   }
 
-  private walk(node: GreenNode, sink: Contribution[], start: number): void {
+  private walkSumTree(sum: GreenSumNode, sink: Contribution[], baseOffset: number, source: SourceReader): void {
+    let offset = baseOffset
+    const visit = (node: GreenSumNode): void => {
+      if ('items' in node) {
+        let rel = leafRestyleCache.get(node)
+        if (rel === undefined) {
+          const fresh: Contribution[] = []
+          const localSource = shiftedReader(source, offset, node.width)
+          const items = node.items
+          let relOff = 0
+          for (let i = 0; i < items.length; i++) {
+            this.walk(items[i], fresh, relOff, localSource)
+            relOff += items[i].width
+          }
+          rel = fresh
+          leafRestyleCache.set(node, rel)
+        }
+        for (let i = 0; i < rel.length; i++) {
+          sink.push(shiftContribution(rel[i], offset))
+        }
+        offset += node.width
+        return
+      }
+      const kids = node.children
+      for (let i = 0; i < kids.length; i++) visit(kids[i])
+    }
+    visit(sum)
+  }
+
+  private walk(node: GreenNode, sink: Contribution[], start: number, source: SourceReader): void {
     const color = colorUsageContributionAt(node, start)
     if (color !== null) sink.push(color)
 
-    const gradientTag = gradientTagContributionAt(node, this.source, start)
+    const gradientTag = gradientTagContributionAt(node, source, start)
     if (gradientTag !== null) sink.push(gradientTag)
 
     if (node.kind === 'text') {
@@ -103,40 +222,50 @@ export class RestyleAnalyzer implements AnalyzerPass {
     if (OPAQUE_KINDS.has(node.kind)) return
 
     // Box titles live in the opening delimiter (`[box=TITLE]`), not in
-    // `node.children`, so parse and walk the title slice at its exact source
-    // offset to detect colours, gradients, and symbols inside box headers.
+    // `node.children`, so inspect the title slice at its exact source offset
+    // to detect colours, gradients, and symbols inside box headers.
     if (BOX_KINDS.has(node.kind) && node.leadingWidth > 0) {
-      const openerEnd = start + node.leadingWidth
-      const eq = this.source.indexOf('=', start)
-      if (eq !== -1 && eq < openerEnd - 1) {
-        const titleStart = eq + 1
-        const titleEnd = openerEnd - 1
-        if (titleEnd > titleStart) {
-          const titleRaw = this.source.slice(titleStart, titleEnd)
-
-          // `[box=Título:#hex]` keeps its accent in the title attribute. It is a
-          // colour the author chose, so a restyle must reach it too; without
-          // this, boxes painted through Canvas's inspector kept the old theme.
-          const accent = /:(#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{3})$/.exec(titleRaw)
+      const opener = source.slice(start, start + node.leadingWidth)
+      const eq = opener.indexOf('=')
+      if (eq !== -1 && eq < opener.length - 1) {
+        const titleStart = start + eq + 1
+        const titleRaw = opener.slice(eq + 1, opener.length - 1)
+        if (titleRaw.length > 0) {
+          // `[box=Título:#hex]` keeps its accent in the title attribute.
+          const accent = BOX_ACCENT_RE.exec(titleRaw)
           if (accent !== null) {
-            const start = titleStart + accent.index + 1
-            const end = start + accent[1].length
-            const model: BoxAccentModel = { hex: canonicalStopHex(accent[1]), start, end }
+            const accentStart = titleStart + accent.index + 1
+            const accentEnd = accentStart + accent[1].length
+            const model: BoxAccentModel = { hex: canonicalStopHex(accent[1]), start: accentStart, end: accentEnd }
             sink.push({
               kind: ContributionKind.Semantic,
               label: 'BoxAccent',
-              // The author wrote this hex; there is nothing to infer.
               confidence: 1,
-              range: { start, end },
+              range: { start: accentStart, end: accentEnd },
               metadata: { model },
               description: `Box accent ${model.hex}`,
             })
           }
 
-          const titleGreen = parseBBCode(titleRaw)
-          this.walk(titleGreen, sink, titleStart)
+          // Fast-path: plain box titles without `[` cannot contain BBCode tags;
+          // scan symbols directly instead of running a full `parseBBCode` per box.
+          if (titleRaw.indexOf('[') === -1) {
+            scanSymbolText(titleRaw, titleStart, sink)
+          } else {
+            const titleGreen = parseBBCode(titleRaw)
+            this.walk(titleGreen, sink, titleStart, source)
+          }
         }
       }
+    }
+
+    // Persistent SumTree fast-path: reuse cached per-leaf contributions whenever
+    // no direct `[color]` children exist at this level (so gradients cannot cross
+    // between SumTree leaves).
+    const sum = node.sumTree
+    if (sum !== null && sum.directColors === 0) {
+      this.walkSumTree(sum, sink, start + node.leadingWidth, source)
+      return
     }
 
     const children = node.children as readonly GreenNode[]
@@ -148,14 +277,14 @@ export class RestyleAnalyzer implements AnalyzerPass {
         sink.push(contribution)
       }
       for (let i = 0; i < children.length; i++) {
-        this.walk(children[i], sink, offsets[i])
+        this.walk(children[i], sink, offsets[i], source)
       }
       return
     }
 
     let offset = start + node.leadingWidth
     for (let i = 0; i < children.length; i++) {
-      this.walk(children[i], sink, offset)
+      this.walk(children[i], sink, offset, source)
       offset += children[i].width
     }
   }

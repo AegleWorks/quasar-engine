@@ -170,6 +170,23 @@ export class SourceText {
    * line, which is what an editor draws. On a document that ends with a line
    * break, `length` is the start of the empty final line, as it is in Roslyn.
    */
+  /** Zero-allocation 0-based line number for `offset`, clamped into `[0, lineCount - 1]`. */
+  lineNumberAt(offset: number): number {
+    if (this.reader instanceof EditedText) return this.reader.positionAt(offset).line
+    const starts = this.lineStarts
+    let at = offset
+    if (at <= 0) return 0
+    if (at > this.reader.length) at = this.reader.length
+    let lo = 0
+    let hi = starts.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >>> 1
+      if (starts[mid] <= at) lo = mid
+      else hi = mid - 1
+    }
+    return lo
+  }
+
   positionAt(offset: number): LineAndCharacter {
     if (this.reader instanceof EditedText) return this.reader.positionAt(offset)
     const starts = this.lineStarts

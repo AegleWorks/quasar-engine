@@ -34,7 +34,11 @@
 
 import type { DocumentModel } from '../Model/DocumentModel'
 import type { RedNode } from '../Syntax/RedNode'
-import type { GreenNode } from '../Syntax/GreenNode'
+import {
+  GREEN_FLAG_HAS_MULTILINE_BLOCK,
+  GREEN_FLAG_HAS_NEWLINE,
+  type GreenNode,
+} from '../Syntax/GreenNode'
 import type { NodeKind, SourceRange } from '../Types/core'
 import type { Diagnostic } from '../Types/diagnostics'
 import type { SymbolInfo } from '../Types/symbols'
@@ -52,6 +56,7 @@ import type {
 } from '../Types/language'
 import { SymbolTable, slugifyHeading } from '../Symbols/SymbolTable'
 import { isBlockKind, getBBCodeTagNames } from '../BBCode/BBCodeToGreenNode'
+import { isCountedBlockKind } from '../Syntax/blockKinds'
 import { extractTextContent } from '../Model/TagRegistry'
 import { attributeVocabularyFor } from '../Utils/TagVocabulary'
 import { LightbulbHost, type LightbulbAction } from '../Fixes/LightbulbHost'
@@ -106,7 +111,23 @@ function closingDelimiter(node: RedNode, source: string): string {
 }
 
 function tagNameOf(node: RedNode, source: string): string | null {
-  return tagNameInDelimiter(openingDelimiter(node, source))?.name ?? null
+  const start = node.innerStart - node.green.leadingWidth
+  const end = node.innerStart
+  if (end - start < 2 || source.charCodeAt(start) !== 91 /* [ */) return null
+  let i = start + 1
+  if (source.charCodeAt(i) === 47 /* / */) i++
+  while (i < end) {
+    const c = source.charCodeAt(i)
+    if (c !== 32 && c !== 9) break
+    i++
+  }
+  const nameStart = i
+  while (i < end) {
+    const c = source.charCodeAt(i)
+    if (c === 93 || c === 61 || c <= 32) break
+    i++
+  }
+  return i > nameStart ? source.slice(nameStart, i) : null
 }
 
 /**
@@ -147,6 +168,58 @@ function collapseWhitespace(value: string): string {
 function preview(text: string): string {
   const flat = collapseWhitespace(text)
   return flat.length > PREVIEW_MAX ? `${flat.slice(0, PREVIEW_MAX)}…` : flat
+}
+
+/**
+ * Bounded preview directly over `GreenNode`: stops as soon as `PREVIEW_MAX + 1`
+ * whitespace-collapsed characters have been collected, avoiding O(N) text
+ * concatenation and `RedNode` materialization on multi-MB containers.
+ */
+function extractGreenTextPreview(root: GreenNode): string {
+  let out = ''
+  let pendingSpace = false
+  const limit = PREVIEW_MAX + 1
+
+  const visit = (node: GreenNode): boolean => {
+    if (node.kind === 'text') {
+      const s = node.text
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i)
+        if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11 || c === 160) {
+          if (out.length > 0) pendingSpace = true
+        } else {
+          if (pendingSpace) {
+            out += ' '
+            pendingSpace = false
+            if (out.length >= limit) return true
+          }
+          out += s[i]
+          if (out.length >= limit) return true
+        }
+      }
+      return false
+    }
+    if (node.kind === 'spacing' || node.kind === 'empty_line') {
+      if (out.length > 0) pendingSpace = true
+      return false
+    }
+    const count = node.childCount
+    if (count === 0) return false
+    if (node.sumTree !== null) {
+      for (let i = 0; i < count; i++) {
+        if (visit(node.childAt(i)!)) return true
+      }
+      return false
+    }
+    const kids = node.children
+    for (let i = 0; i < count; i++) {
+      if (visit(kids[i])) return true
+    }
+    return false
+  }
+
+  visit(root)
+  return out.length > PREVIEW_MAX ? `${out.slice(0, PREVIEW_MAX)}…` : out
 }
 
 /** Shift every range in an outline subtree by `delta`, preserving ids. */
@@ -313,46 +386,61 @@ export class LanguageService {
   /** Outline entries produced by a top-level block (usually zero or one). */
   private outlineBlock(block: RedNode): LanguageSymbol[] {
     const out: LanguageSymbol[] = []
-    this.collectOutline(block, out)
+    this.collectOutline(block, this.model.source, out)
     return out
   }
 
-  private collectOutline(node: RedNode, out: LanguageSymbol[]): void {
-    if (!isBlockKind(node.kind) || NOT_IN_OUTLINE.has(node.kind)) {
-      for (const child of node.children) this.collectOutline(child, out)
+  private collectOutline(node: RedNode, source: string, out: LanguageSymbol[]): void {
+    const green = node.green
+    // O(1) monoid prune: a subtree with zero content blocks can never produce
+    // an outline symbol. Avoids materializing 1M+ inline/leaf RedNodes.
+    if (green.blockCount === 0) return
+
+    const kind = node.kind
+    if (!isBlockKind(kind) || NOT_IN_OUTLINE.has(kind)) {
+      const kids = node.children
+      for (let i = 0; i < kids.length; i++) {
+        if (kids[i].green.blockCount > 0) this.collectOutline(kids[i], source, out)
+      }
       return
     }
 
+    const start = node.innerStart - green.leadingWidth
+    const end = start + green.width
+    const hasChildBlocks = green.blockCount > isCountedBlockKind(kind)
     out.push({
-      name: this.nameOf(node, this.model.source),
-      detail: tagNameOf(node, this.model.source) ?? node.kind,
-      kind: node.kind,
-      range: { start: node.range.start, end: node.range.end },
-      selectionRange: { start: node.range.start, end: node.innerStart },
+      name: this.nameOf(node),
+      detail: tagNameOf(node, source) ?? kind,
+      kind,
+      range: { start, end },
+      selectionRange: { start, end: start + green.leadingWidth },
       nodeId: node.id,
-      children: this.outlineChildren(node),
+      children: hasChildBlocks ? this.outlineChildren(node, source) : [],
     })
   }
 
-  private outlineChildren(node: RedNode): LanguageSymbol[] {
+  private outlineChildren(node: RedNode, source: string): LanguageSymbol[] {
     const out: LanguageSymbol[] = []
-    for (const child of node.children) this.collectOutline(child, out)
+    const kids = node.children
+    for (let i = 0; i < kids.length; i++) {
+      if (kids[i].green.blockCount > 0) this.collectOutline(kids[i], source, out)
+    }
     return out
   }
 
-  private nameOf(node: RedNode, source: string): string {
+  private nameOf(node: RedNode): string {
     const title = node.metadata?.title ?? node.metadata?.source ?? node.metadata?.username
     if (typeof title === 'string' && title.trim() !== '') return preview(title)
 
     if (node.kind === 'heading') {
-      const text = preview(extractTextContent(node))
+      const text = extractGreenTextPreview(node.green)
       if (text !== '') return text
     }
 
     const definition = this.model.tagRegistry.getByKind(node.kind)
     const label = definition?.label ?? node.kind
 
-    const text = preview(extractTextContent(node))
+    const text = extractGreenTextPreview(node.green)
     return text === '' ? label : `${label}: ${text}`
   }
 
@@ -868,10 +956,11 @@ export class LanguageService {
 
     const root = this.model.redRoot
     const ranges: FoldingRange[] = []
-    if (root !== null) {
+    if (root !== null && (root.green.syntaxFlags & GREEN_FLAG_HAS_MULTILINE_BLOCK) !== 0) {
       const text = this.model.sourceText
       for (const block of root.children) {
-        const blockLine = text.positionAt(block.range.start).line
+        if ((block.green.syntaxFlags & GREEN_FLAG_HAS_MULTILINE_BLOCK) === 0) continue
+        const blockLine = text.lineNumberAt(block.innerStart - block.green.leadingWidth)
         const cached = this._blockFolding.get(block.green)
         if (cached !== undefined && cached.node === block) {
           for (const range of cached.ranges) {
@@ -885,7 +974,7 @@ export class LanguageService {
         }
 
         const relative: FoldingRange[] = []
-        this.collectFolding(block, text, blockLine, relative)
+        this.collectFoldingGreen(block.green, block.innerStart - block.green.leadingWidth, text, blockLine, relative)
         this._blockFolding.set(block.green, { node: block, ranges: relative })
         for (const range of relative) {
           ranges.push({
@@ -902,18 +991,72 @@ export class LanguageService {
     return ranges
   }
 
-  private collectFolding(
-    node: RedNode,
+  /**
+   * Collect folding ranges directly over `GreenNode` without materializing
+   * `RedNode`s or `{ line, character }` objects, pruning zero-block subtrees
+   * and single-line subtrees in O(1) via `GREEN_FLAG_HAS_MULTILINE_BLOCK`.
+   */
+  private collectFoldingGreen(
+    node: GreenNode,
+    start: number,
     text: DocumentModel['sourceText'],
     blockLine: number,
     out: FoldingRange[],
   ): void {
-    if (isBlockKind(node.kind) && !NOT_IN_OUTLINE.has(node.kind) && node.range.end > node.range.start) {
-      const startLine = text.positionAt(node.range.start).line - blockLine
-      const endLine = text.positionAt(node.range.end - 1).line - blockLine
-      if (endLine > startLine) out.push({ startLine, endLine, kind: 'block' })
+    if (
+      node.blockCount === 0 ||
+      node.width <= 1 ||
+      (node.syntaxFlags & GREEN_FLAG_HAS_NEWLINE) === 0
+    ) {
+      return
     }
-    for (const child of node.children) this.collectFolding(child, text, blockLine, out)
+    const end = start + node.width
+    const startLine = text.lineNumberAt(start) - blockLine
+    const endLine = text.lineNumberAt(end - 1) - blockLine
+    // A single-line subtree can never contain a multi-line folding range.
+    if (endLine <= startLine) return
+
+    const kind = node.kind as NodeKind
+    if (isBlockKind(kind) && !NOT_IN_OUTLINE.has(kind)) {
+      out.push({ startLine, endLine, kind: 'block' })
+      if (node.blockCount <= isCountedBlockKind(kind)) return
+    }
+
+    const childCount = node.childCount
+    if (childCount === 0) return
+    let offset = start + node.leadingWidth
+    if (node.sumTree !== null) {
+      if ((node.sumTree.syntaxFlags & GREEN_FLAG_HAS_MULTILINE_BLOCK) === 0) return
+      const visitTree = (tree: import('../Syntax/ChildSumTree').GreenSumNode): void => {
+        if (tree.blockCount === 0 || (tree.syntaxFlags & GREEN_FLAG_HAS_MULTILINE_BLOCK) === 0) {
+          offset += tree.width
+          return
+        }
+        if ('items' in tree) {
+          const items = tree.items
+          for (let i = 0; i < items.length; i++) {
+            const c = items[i]
+            if (c.blockCount > 0 && (c.syntaxFlags & GREEN_FLAG_HAS_MULTILINE_BLOCK) !== 0) {
+              this.collectFoldingGreen(c, offset, text, blockLine, out)
+            }
+            offset += c.width
+          }
+          return
+        }
+        const kids = tree.children
+        for (let i = 0; i < kids.length; i++) visitTree(kids[i])
+      }
+      visitTree(node.sumTree)
+      return
+    }
+    const kids = node.children
+    for (let i = 0; i < childCount; i++) {
+      const c = kids[i]
+      if (c.blockCount > 0 && (c.syntaxFlags & GREEN_FLAG_HAS_MULTILINE_BLOCK) !== 0) {
+        this.collectFoldingGreen(c, offset, text, blockLine, out)
+      }
+      offset += c.width
+    }
   }
 
   // ── Cache and stats ─────────────────────────────────────────────

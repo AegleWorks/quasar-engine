@@ -30,7 +30,14 @@
  * bytes are.
  */
 
-import { RedNode } from '../Syntax/RedNode'
+import {
+  GREEN_FLAG_HAS_FRAGMENT_URL,
+  GREEN_FLAG_HAS_SYMBOL,
+  type GreenNode,
+} from '../Syntax/GreenNode'
+import type { GreenSumNode } from '../Syntax/ChildSumTree'
+import { isParsedRoot } from '../Syntax/PlainBlocks'
+import { RedNode, isRedTreeMutated } from '../Syntax/RedNode'
 import { extractTextContent } from '../Model/TagRegistry'
 import type { SymbolInfo, Reference, SymbolSearchResult } from '../Types/symbols'
 
@@ -77,6 +84,56 @@ export class SymbolTable {
   build(root: RedNode, source?: string): void {
     this.symbols.clear()
     this.nodeToSymbolName.clear()
+
+    // Fast path for unmutated parsed trees: built-in BBCode tags never carry
+    // `id`/`goto` metadata, so symbols come exclusively from `heading` nodes
+    // and `[url=#...]` fragment links. Prune subtrees without the relevant
+    // monoid bits in O(1) without materializing untouched RedNodes.
+    if (isParsedRoot(root) && !isRedTreeMutated(root)) {
+      if ((root.green.syntaxFlags & GREEN_FLAG_HAS_SYMBOL) === 0) return
+
+      const symbolNodes: RedNode[] = []
+      collectRedByFlag(root, GREEN_FLAG_HAS_SYMBOL, symbolNodes)
+      for (let i = 0; i < symbolNodes.length; i++) {
+        const node = symbolNodes[i]
+        const id = node.metadata?.id
+        if (typeof id !== 'string' || id === '') continue
+        const existing = this.symbols.get(id)
+        if (existing) {
+          this.nodeToSymbolName.set(node.id, id)
+          continue
+        }
+        const symbol: SymbolInfo = {
+          id: symbolId(id, node.range.start),
+          name: id,
+          kind: 'id_definition',
+          definitionNodeId: node.id,
+          definitionRange: { start: node.range.start, end: node.range.end },
+          containerNodeId: root.id,
+          references: [],
+        }
+        this.symbols.set(id, symbol)
+        this.nodeToSymbolName.set(node.id, id)
+      }
+      this.buildHeadingSymbols(symbolNodes, root)
+      if (this.symbols.size === 0 || (root.green.syntaxFlags & GREEN_FLAG_HAS_FRAGMENT_URL) === 0) {
+        return
+      }
+
+      const byLowerName = new Map<string, SymbolInfo>()
+      for (const symbol of this.symbols.values()) {
+        byLowerName.set(symbol.name.toLowerCase(), symbol)
+      }
+
+      const urls: RedNode[] = []
+      collectRedByFlag(root, GREEN_FLAG_HAS_FRAGMENT_URL, urls)
+      for (let i = 0; i < urls.length; i++) {
+        if (urls[i].kind === 'url') {
+          this.resolveUrlFragmentReference(urls[i], byLowerName, source)
+        }
+      }
+      return
+    }
 
     const nodes: RedNode[] = []
     root.walk(node => { nodes.push(node) })
@@ -132,33 +189,41 @@ export class SymbolTable {
       }
 
       if (node.kind !== 'url') continue
-      const href = node.metadata?.href
-      if (typeof href !== 'string' || !href.startsWith('#')) continue
-
-      const fragment = href.slice(1)
-      let decoded = fragment
-      try {
-        decoded = decodeURIComponent(fragment)
-      } catch {
-        // A malformed escape is still a fragment the author wrote; match it as
-        // it appears rather than throw.
-      }
-      const symbol = byLowerName.get(decoded.toLowerCase())
-      if (!symbol) continue
-
-      // Point at the fragment itself, not the whole `[url=…]` tag. Without the
-      // source there is no exact span, so the whole node is the honest answer.
-      let range = { start: node.range.start, end: node.range.end }
-      if (source !== undefined) {
-        const delimiter = source.slice(node.range.start, node.innerStart)
-        const at = delimiter.indexOf(href)
-        if (at >= 0) {
-          const start = node.range.start + at
-          range = { start, end: start + href.length }
-        }
-      }
-      this.addReference(symbol, node, range, symbol.name)
+      this.resolveUrlFragmentReference(node, byLowerName, source)
     }
+  }
+
+  private resolveUrlFragmentReference(
+    node: RedNode,
+    byLowerName: ReadonlyMap<string, SymbolInfo>,
+    source?: string,
+  ): void {
+    const href = node.metadata?.href
+    if (typeof href !== 'string' || !href.startsWith('#')) return
+
+    const fragment = href.slice(1)
+    let decoded = fragment
+    try {
+      decoded = decodeURIComponent(fragment)
+    } catch {
+      // A malformed escape is still a fragment the author wrote; match it as
+      // it appears rather than throw.
+    }
+    const symbol = byLowerName.get(decoded.toLowerCase())
+    if (!symbol) return
+
+    // Point at the fragment itself, not the whole `[url=…]` tag. Without the
+    // source there is no exact span, so the whole node is the honest answer.
+    let range = { start: node.range.start, end: node.range.end }
+    if (source !== undefined) {
+      const delimiter = source.slice(node.range.start, node.innerStart)
+      const at = delimiter.indexOf(href)
+      if (at >= 0) {
+        const start = node.range.start + at
+        range = { start, end: start + href.length }
+      }
+    }
+    this.addReference(symbol, node, range, symbol.name)
   }
 
   /**
@@ -261,4 +326,55 @@ export class SymbolTable {
  */
 function symbolId(name: string, offset: number): string {
   return `sym:${name}@${offset}`
+}
+
+/**
+ * Collect matching `RedNode`s in document order by descending only into
+ * subtrees whose `GreenNode.syntaxFlags` carry `flag`. Untouched `GreenSumTree`
+ * branches are pruned in O(1) without materializing `RedNode`s.
+ */
+function collectRedByFlag(node: RedNode, flag: number, out: RedNode[]): void {
+  const green: GreenNode = node.green
+  if ((green.syntaxFlags & flag) === 0) return
+  if (
+    (flag === GREEN_FLAG_HAS_SYMBOL && (node.kind === 'heading' || node.kind === 'map')) ||
+    (flag === GREEN_FLAG_HAS_FRAGMENT_URL && node.kind === 'url')
+  ) {
+    out.push(node)
+  }
+
+  const sumTree = green.sumTree
+  if (sumTree !== null) {
+    if ((sumTree.syntaxFlags & flag) === 0) return
+    const visitSum = (tree: GreenSumNode, baseIdx: number): void => {
+      if ((tree.syntaxFlags & flag) === 0) return
+      if ('items' in tree) {
+        const items = tree.items
+        for (let i = 0; i < items.length; i++) {
+          if ((items[i].syntaxFlags & flag) !== 0) {
+            const child = node.childAt(baseIdx + i)
+            if (child !== undefined) collectRedByFlag(child, flag, out)
+          }
+        }
+        return
+      }
+      const kids = tree.children
+      let idx = baseIdx
+      for (let i = 0; i < kids.length; i++) {
+        const c = kids[i]
+        if ((c.syntaxFlags & flag) !== 0) visitSum(c, idx)
+        idx += c.count
+      }
+    }
+    visitSum(sumTree, 0)
+    return
+  }
+
+  const gKids = green.children
+  for (let i = 0; i < gKids.length; i++) {
+    if ((gKids[i].syntaxFlags & flag) !== 0) {
+      const child = node.childAt(i)
+      if (child !== undefined) collectRedByFlag(child, flag, out)
+    }
+  }
 }

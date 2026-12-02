@@ -19,6 +19,7 @@
 
 import type { GreenNode } from './GreenNode'
 import type { RedNode } from './RedNode'
+import { blockBoundaryKind, closesBlockBoundary } from '../BBCode/BlockBoundaries'
 
 /** Minimum child count to promote a node's children to a persistent SumTree. */
 export const SUM_TREE_THRESHOLD = 256
@@ -37,6 +38,22 @@ export interface GreenSumLeaf {
   readonly width: number
   /** Number of newline leaves, or -1 when visual blocks can also split chunks. */
   readonly lineBreaks: number
+  /** Total counted content blocks in this leaf's subtrees (O(1) monoid summary). */
+  readonly blockCount: number
+  /** Total GreenNode instances across this leaf's subtrees (O(1) monoid summary). */
+  readonly nodeCount: number
+  /** Total outline landmarks across this leaf's subtrees (O(1) monoid summary). */
+  readonly landmarkCount: number
+  /** Number of direct `color` child nodes in this leaf, capped at 3. */
+  readonly directColors: number
+  /** Bitwise OR of `GreenNode.syntaxFlags` across this leaf's subtrees. */
+  readonly syntaxFlags: number
+  /** First child's `blockBoundaryKind` (0 = empty, 1 = text, 2 = break, 3 = block). */
+  readonly firstBoundary: number
+  /** Last child's `blockBoundaryKind` (0 = empty, 1 = text, 2 = break, 3 = block). */
+  readonly lastBoundary: number
+  /** Internal block-slice boundaries strictly within this leaf (O(1) monoid). */
+  readonly boundaries: number
   readonly items: readonly GreenNode[]
 }
 
@@ -45,6 +62,22 @@ export interface GreenSumBranch {
   readonly count: number
   readonly width: number
   readonly lineBreaks: number
+  /** Total counted content blocks in this branch's subtrees (O(1) monoid summary). */
+  readonly blockCount: number
+  /** Total GreenNode instances across this branch's subtrees (O(1) monoid summary). */
+  readonly nodeCount: number
+  /** Total outline landmarks across this branch's subtrees (O(1) monoid summary). */
+  readonly landmarkCount: number
+  /** Number of direct `color` child nodes in this branch, capped at 3. */
+  readonly directColors: number
+  /** Bitwise OR of `GreenNode.syntaxFlags` across this branch's subtrees. */
+  readonly syntaxFlags: number
+  /** First descendant's `blockBoundaryKind`. */
+  readonly firstBoundary: number
+  /** Last descendant's `blockBoundaryKind`. */
+  readonly lastBoundary: number
+  /** Internal block-slice boundaries strictly within this branch (O(1) monoid). */
+  readonly boundaries: number
   readonly children: readonly GreenSumNode[]
 }
 
@@ -58,26 +91,70 @@ function lineBreaksFor(node: GreenNode): number {
 function makeGreenLeaf(items: readonly GreenNode[]): GreenSumLeaf {
   let width = 0
   let lineBreaks = 0
+  let blockCount = 0
+  let nodeCount = 0
+  let landmarkCount = 0
+  let directColors = 0
+  let syntaxFlags = 0
+  let firstBoundary = 0
+  let lastBoundary = 0
+  let boundaries = 0
   for (let i = 0; i < items.length; i++) {
-    width += items[i].width
+    const item = items[i]
+    width += item.width
+    blockCount += item.blockCount
+    nodeCount += item.nodeCount
+    landmarkCount += item.landmarkCount
+    if (item.kind === 'color' && directColors < 3) directColors++
+    syntaxFlags |= item.syntaxFlags
+    const bk = blockBoundaryKind(item.kind)
+    if (i === 0) firstBoundary = bk
+    else if (closesBlockBoundary(lastBoundary, bk)) boundaries++
+    lastBoundary = bk
     if (lineBreaks >= 0) {
-      const lines = lineBreaksFor(items[i])
+      const lines = lineBreaksFor(item)
       lineBreaks = lines < 0 ? -1 : lineBreaks + lines
     }
   }
-  return { height: 0, count: items.length, width, lineBreaks, items }
+  return {
+    height: 0, count: items.length, width, lineBreaks, blockCount, nodeCount, landmarkCount, directColors, syntaxFlags,
+    firstBoundary, lastBoundary, boundaries, items,
+  }
 }
 
 function makeGreenBranch(height: number, children: readonly GreenSumNode[]): GreenSumBranch {
   let count = 0
   let width = 0
   let lineBreaks = 0
+  let blockCount = 0
+  let nodeCount = 0
+  let landmarkCount = 0
+  let directColors = 0
+  let syntaxFlags = 0
+  let firstBoundary = 0
+  let lastBoundary = 0
+  let boundaries = 0
   for (let i = 0; i < children.length; i++) {
-    count += children[i].count
-    width += children[i].width
-    if (lineBreaks >= 0) lineBreaks = children[i].lineBreaks < 0 ? -1 : lineBreaks + children[i].lineBreaks
+    const child = children[i]
+    count += child.count
+    width += child.width
+    blockCount += child.blockCount
+    nodeCount += child.nodeCount
+    landmarkCount += child.landmarkCount
+    if (directColors < 3) directColors = Math.min(3, directColors + child.directColors)
+    syntaxFlags |= child.syntaxFlags
+    if (child.count > 0) {
+      if (firstBoundary === 0) firstBoundary = child.firstBoundary
+      else if (closesBlockBoundary(lastBoundary, child.firstBoundary)) boundaries++
+      boundaries += child.boundaries
+      lastBoundary = child.lastBoundary
+    }
+    if (lineBreaks >= 0) lineBreaks = child.lineBreaks < 0 ? -1 : lineBreaks + child.lineBreaks
   }
-  return { height, count, width, lineBreaks, children }
+  return {
+    height, count, width, lineBreaks, blockCount, nodeCount, landmarkCount, directColors, syntaxFlags,
+    firstBoundary, lastBoundary, boundaries, children,
+  }
 }
 
 /** Build a balanced persistent `GreenSumNode` from a flat array in O(N). */
@@ -245,13 +322,33 @@ export function greenSumReplaceAt(
   if (root.height === 0) {
     const old = (root as GreenSumLeaf).items
     const next = old.slice()
-    const delta = replacement.width - old[index].width
+    const prevItem = old[index]
+    const delta = replacement.width - prevItem.width
+    const blockDelta = replacement.blockCount - prevItem.blockCount
+    const nodeDelta = replacement.nodeCount - prevItem.nodeCount
+    const landmarkDelta = replacement.landmarkCount - prevItem.landmarkCount
+    const colorChanged = (prevItem.kind === 'color') !== (replacement.kind === 'color')
+    const boundaryChanged = blockBoundaryKind(prevItem.kind) !== blockBoundaryKind(replacement.kind)
     next[index] = replacement
     const lines = lineBreaksFor(replacement)
-    const previous = lineBreaksFor(old[index])
-    if (previous < 0 && lines >= 0) return makeGreenLeaf(next)
-    return { height: 0, count: root.count, width: root.width + delta, items: next,
-      lineBreaks: root.lineBreaks < 0 || lines < 0 ? -1 : root.lineBreaks + lines - previous }
+    const previous = lineBreaksFor(prevItem)
+    const clearingFlags = (prevItem.syntaxFlags & ~replacement.syntaxFlags) !== 0
+    if ((previous < 0 && lines >= 0) || clearingFlags || colorChanged || boundaryChanged) return makeGreenLeaf(next)
+    return {
+      height: 0,
+      count: root.count,
+      width: root.width + delta,
+      blockCount: root.blockCount + blockDelta,
+      nodeCount: root.nodeCount + nodeDelta,
+      landmarkCount: root.landmarkCount + landmarkDelta,
+      directColors: root.directColors,
+      syntaxFlags: root.syntaxFlags | replacement.syntaxFlags,
+      firstBoundary: root.firstBoundary,
+      lastBoundary: root.lastBoundary,
+      boundaries: root.boundaries,
+      items: next,
+      lineBreaks: root.lineBreaks < 0 || lines < 0 ? -1 : root.lineBreaks + lines - previous,
+    }
   }
   const oldKids = (root as GreenSumBranch).children
   let idx = index
@@ -261,11 +358,27 @@ export function greenSumReplaceAt(
       const updated = greenSumReplaceAt(c, idx, replacement)
       const nextKids = oldKids.slice()
       nextKids[i] = updated
-      if (c.lineBreaks < 0 && updated.lineBreaks >= 0) return makeGreenBranch(root.height, nextKids)
+      const clearingFlags = (c.syntaxFlags & ~updated.syntaxFlags) !== 0
+      const colorChanged = c.directColors !== updated.directColors
+      const boundaryChanged =
+        c.firstBoundary !== updated.firstBoundary ||
+        c.lastBoundary !== updated.lastBoundary ||
+        c.boundaries !== updated.boundaries
+      if ((c.lineBreaks < 0 && updated.lineBreaks >= 0) || clearingFlags || colorChanged || boundaryChanged) {
+        return makeGreenBranch(root.height, nextKids)
+      }
       return {
         height: root.height,
         count: root.count,
         width: root.width + (updated.width - c.width),
+        blockCount: root.blockCount + (updated.blockCount - c.blockCount),
+        nodeCount: root.nodeCount + (updated.nodeCount - c.nodeCount),
+        landmarkCount: root.landmarkCount + (updated.landmarkCount - c.landmarkCount),
+        directColors: root.directColors,
+        syntaxFlags: root.syntaxFlags | updated.syntaxFlags,
+        firstBoundary: root.firstBoundary,
+        lastBoundary: root.lastBoundary,
+        boundaries: root.boundaries,
         lineBreaks: root.lineBreaks < 0 || updated.lineBreaks < 0 ? -1 : root.lineBreaks + updated.lineBreaks - c.lineBreaks,
         children: nextKids,
       }
@@ -507,6 +620,35 @@ export type RedSumNode = RedSumLeaf | RedSumBranch | DeferredRedSum
 
 export function deferRedSum(green: GreenSumNode, build: BuildRedChild): RedSumNode {
   return { height: green.height, green, build }
+}
+
+/**
+ * Search ONLY already-materialized `RedNode`s inside a `RedSumNode`, skipping
+ * unrealized deferred subtrees and sparse `undefined` leaf slots in O(1).
+ */
+export function findMaterializedRed(
+  root: RedSumNode,
+  predicate: (node: RedNode) => RedNode | null,
+): RedNode | null {
+  const ready = 'items' in root || 'children' in root ? root : root.realized
+  if (!ready) return null
+  if ('items' in ready) {
+    const items = ready.items
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]
+      if (item !== undefined) {
+        const hit = predicate(item)
+        if (hit !== null) return hit
+      }
+    }
+    return null
+  }
+  const kids = ready.children
+  for (let i = 0; i < kids.length; i++) {
+    const hit = findMaterializedRed(kids[i], predicate)
+    if (hit !== null) return hit
+  }
+  return null
 }
 
 function realizeRedSum(node: RedSumNode): RedSumLeaf | RedSumBranch {

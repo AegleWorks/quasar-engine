@@ -1,4 +1,10 @@
-import { GreenNode, greenLeaf } from '../Syntax/GreenNode'
+import {
+  GreenNode,
+  GREEN_FLAG_HAS_DOLLAR,
+  GREEN_FLAG_HAS_NEWLINE,
+  GREEN_FLAG_NON_CANONICAL_EXPORT,
+  greenLeaf,
+} from '../Syntax/GreenNode'
 import { SUM_TREE_THRESHOLD, type GreenSumNode } from '../Syntax/ChildSumTree'
 import { isPlainDocument, literalLineMask, rememberLiteralLineMask, rememberPlainDocument } from '../Syntax/PlainBlocks'
 import { createBBCodeScanner } from '../Lexer/BBCodeLexer'
@@ -9,12 +15,14 @@ import { frameIndex, rememberDeferredFrame, rememberFrame, type FrameCheckpoint 
 
 // Bump when the on-disk format or the parser's Green syntax changes. The BBCode
 // source is always authoritative; these records are a regenerable cache.
-const PAGE_FORMAT = 5
+const PAGE_FORMAT = 8
 const FANOUT = 64
 const LINES_PER_MARK = 64
 // Height, UTF-16 width, node and line counts, child/page range, absolute leaf
-// start, visual boundary count, and the boundary kinds at the two ends.
-const STRIDE = 9
+// start, visual boundary count, boundary/line mask, content block count,
+// structural syntax flags, subtree GreenNode count, direct color count (0..3),
+// and outline landmark count.
+const STRIDE = 14
 export const MIN_PAGED_SOURCE = 8192
 
 export interface BBCodePages {
@@ -55,19 +63,33 @@ export function compileLiteralBBCodePages(source: string, dialect: string): BBCo
   let sourceStart = 0
   let width = 0
   let breaks = 0
+  let nonCanonicalBreak = false
+  const hasDollarAnywhere = source.includes('$')
   const pushPage = () => {
     const count = words.length - pageStart
     if (count === 0) return
-    directory.push(0, width, count, breaks, pageStart, count, sourceStart, 0, 0)
+    let flags = breaks > 0 ? GREEN_FLAG_HAS_NEWLINE : 0
+    if (nonCanonicalBreak) flags |= GREEN_FLAG_NON_CANONICAL_EXPORT
+    if (hasDollarAnywhere) {
+      const dollarAt = source.indexOf('$', sourceStart)
+      if (dollarAt !== -1 && dollarAt < sourceStart + width) flags |= GREEN_FLAG_HAS_DOLLAR
+    }
+    // Each paragraph (`count - breaks`) has 2 nodes (paragraph + text); each break has 1.
+    const nodeCount = 2 * count - breaks
+    directory.push(0, width, count, breaks, pageStart, count, sourceStart, 0, 0, count - breaks, flags, nodeCount, 0, 0)
     sourceStart += width
     pageStart = words.length
     width = 0
     breaks = 0
+    nonCanonicalBreak = false
   }
   const push = (size: number, kind: number) => {
     words.push(size * 4 + kind)
     width += size
-    if (kind !== 0) breaks++
+    if (kind !== 0) {
+      breaks++
+      if (size !== 1) nonCanonicalBreak = true
+    }
     if (words.length - pageStart === FANOUT) pushPage()
   }
   let at = 0
@@ -117,6 +139,11 @@ function buildDirectory(directory: number[], mixed: boolean): Uint32Array {
       let boundaries = 0
       let lastKind = 0
       let lineMask = 3
+      let blockCount = 0
+      let syntaxFlags = 0
+      let nodeCount = 0
+      let directColors = 0
+      let landmarkCount = 0
       const firstKind = directory[from * STRIDE + 8] & 3
       for (let i = from * STRIDE; i < through * STRIDE; i += STRIDE) {
         branchWidth += directory[i + 1]
@@ -129,9 +156,14 @@ function buildDirectory(directory: number[], mixed: boolean): Uint32Array {
           lineMask &= (count & 1) ? (mask >> 1) | ((mask & 1) << 1) : mask
         }
         count += directory[i + 2]
+        blockCount += directory[i + 9]
+        syntaxFlags |= directory[i + 10]
+        nodeCount += directory[i + 11]
+        if (directColors < 3) directColors = Math.min(3, directColors + directory[i + 12])
+        landmarkCount += directory[i + 13]
       }
       directory.push(height, branchWidth, count, lines, from, through - from, 0, boundaries,
-        firstKind | lastKind << 2 | lineMask << 4)
+        firstKind | lastKind << 2 | lineMask << 4, blockCount, syntaxFlags, nodeCount, directColors, landmarkCount)
     }
     start = end
     end = directory.length / STRIDE
@@ -147,13 +179,60 @@ function framePoints(node: GreenNode): FrameCheckpoint[] {
   return points ? Array.from({ length: points.count }, (_, i) => points.at(i)!) : []
 }
 
+function forEachSumLeaf(tree: GreenSumNode, visit: (items: readonly GreenNode[]) => void): void {
+  if ('items' in tree) {
+    visit(tree.items)
+    return
+  }
+  const kids = tree.children
+  for (let i = 0; i < kids.length; i++) forEachSumLeaf(kids[i], visit)
+}
+
+function sameStoredGreen(a: GreenNode, b: GreenNode): boolean {
+  if (a === b) return true
+  if (
+    a.kind !== b.kind ||
+    a.width !== b.width ||
+    a.leadingWidth !== b.leadingWidth ||
+    a.trailingWidth !== b.trailingWidth ||
+    a.text !== b.text ||
+    a.isLeaf !== b.isLeaf ||
+    a.childCount !== b.childCount
+  ) {
+    return false
+  }
+  const fa = frameIndex(a)
+  const fb = frameIndex(b)
+  if (fa !== fb) {
+    if (!fa || !fb || fa.tag !== fb.tag || Boolean(fa.points) !== Boolean(fb.points)) return false
+    if (fa.points && fb.points) return false
+  }
+  if (a.isLeaf) return true
+  if (a.childCount >= SUM_TREE_THRESHOLD) return false
+  const ca = a.children
+  const cb = b.children
+  for (let i = 0; i < ca.length; i++) {
+    if (!sameStoredGreen(ca[i], cb[i])) return false
+  }
+  return true
+}
+
+function sameStoredSlice(a: readonly GreenNode[], b: readonly GreenNode[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (!sameStoredGreen(a[i], b[i])) return false
+  }
+  return true
+}
+
 /** Compile a local sidecar with the same parser configuration used by the editor. */
 export function compileBBCodePages(source: string, dialect: BBCodeDialect): BBCodePages | undefined {
   if (source.length < MIN_PAGED_SOURCE || source.length >= 0x3fffffff) return undefined
   const literal = compileLiteralBBCodePages(source, dialect)
   if (literal) return literal
   const checkpoints: RootParseCheckpoint[] = []
-  const root = parseTokensToGreen(createBBCodeScanner(source), source, {
+  const root = parseTokensToGreen(createBBCodeScanner(source, { reuseToken: true }), source, {
     dialect,
     frameCheckpoints: true,
     parseStateOut: { stackDepthAtEnd: 0, endAutoClosed: null, rootCheckpoints: checkpoints },
@@ -161,6 +240,7 @@ export function compileBBCodePages(source: string, dialect: BBCodeDialect): BBCo
   if (root.kind !== 'document' || root.width !== source.length || !root.childCount) return undefined
   const records: string[] = []
   const recordIndices = new Map<string, number>()
+  const pageSamplesByKey = new Map<number, Array<{ children: readonly GreenNode[]; page: number }>>()
   const branches: Uint32Array[] = []
   const store = (node: GreenNode): StoredGreen => {
     let body: number | StoredGreen[]
@@ -172,37 +252,93 @@ export function compileBBCodePages(source: string, dialect: BBCodeDialect): BBCo
     if (frame) stored.push(frame.points ? [frame.tag, JSON.stringify(framePoints(node))] : [frame.tag])
     return stored
   }
+
   const pack = (node: GreenNode): Uint32Array => {
     const directory: number[] = []
     let sourceStart = 0
-    for (let at = 0; at < node.childCount; at += FANOUT) {
-      const children = node.sliceChildren(at, Math.min(at + FANOUT, node.childCount))
+    let prevChildren: readonly GreenNode[] | null = null
+    let prevPage = -1
+
+    const emitSlice = (children: readonly GreenNode[]): void => {
       let width = 0
       let breaks = 0
       let boundaries = 0
       let lastKind = 0
+      let blockCount = 0
+      let syntaxFlags = 0
+      let nodeCount = 0
+      let directColors = 0
+      let landmarkCount = 0
       const firstKind = blockBoundaryKind(children[0].kind)
-      for (const child of children) {
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i]
         const kind = blockBoundaryKind(child.kind)
         if (lastKind !== 0 && closesBlockBoundary(lastKind, kind)) boundaries++
         lastKind = kind
         width += child.width
+        blockCount += child.blockCount
+        nodeCount += child.nodeCount
+        landmarkCount += child.landmarkCount
+        if (child.kind === 'color' && directColors < 3) directColors++
+        syntaxFlags |= child.syntaxFlags
         if (breaks < 0) continue
         if (child.kind === 'spacing' || child.kind === 'empty_line') breaks++
         else if (child.kind !== 'paragraph' && child.kind !== 'text') breaks = -1
       }
-      const record = JSON.stringify(children.map(store))
-      let page = recordIndices.get(record)
-      if (page === undefined) {
-        page = records.length
-        records.push(record)
-        recordIndices.set(record, page)
+
+      let page = -1
+      if (prevChildren !== null && sameStoredSlice(prevChildren, children)) {
+        page = prevPage
+      } else {
+        const key = (width * 65599 + children.length * 131 + blockCount) | 0
+        const bucket = pageSamplesByKey.get(key)
+        if (bucket !== undefined) {
+          for (let i = 0; i < bucket.length; i++) {
+            if (sameStoredSlice(bucket[i].children, children)) {
+              page = bucket[i].page
+              break
+            }
+          }
+        }
+        if (page === -1) {
+          const record = JSON.stringify(children.map(store))
+          const existing = recordIndices.get(record)
+          if (existing !== undefined) {
+            page = existing
+          } else {
+            page = records.length
+            records.push(record)
+            recordIndices.set(record, page)
+          }
+          if (bucket !== undefined) {
+            if (bucket.length < 4) bucket.push({ children, page })
+          } else {
+            pageSamplesByKey.set(key, [{ children, page }])
+          }
+        }
       }
+      prevChildren = children
+      prevPage = page
+
       directory.push(0, width, children.length, breaks, page, children.length, sourceStart,
-        boundaries, firstKind | lastKind << 2 | literalLineMask(children) << 4)
+        boundaries, firstKind | lastKind << 2 | literalLineMask(children) << 4, blockCount, syntaxFlags, nodeCount, directColors, landmarkCount)
       sourceStart += width
     }
-    return buildDirectory(directory, true)
+
+    const sumTree = node.sumTree
+    if (sumTree !== null) {
+      forEachSumLeaf(sumTree, emitSlice)
+    } else {
+      const kids = node.children
+      for (let at = 0; at < kids.length; at += FANOUT) {
+        emitSlice(kids.slice(at, Math.min(at + FANOUT, kids.length)))
+      }
+    }
+    const dir = buildDirectory(directory, true)
+    if (dir.length >= STRIDE) {
+      dir[dir.length - STRIDE + 10] |= node.syntaxFlags
+    }
+    return dir
   }
   return {
     format: PAGE_FORMAT, source, dialect, directory: pack(root), words: new Uint32Array(),
@@ -215,8 +351,17 @@ export function compileBBCodePages(source: string, dialect: BBCodeDialect): BBCo
 
 function compileLineStarts(source: string): Uint32Array {
   const starts = [0]
-  const newline = /\r\n|[\r\n]/g
   let line = 0
+  if (!source.includes('\r')) {
+    let at = source.indexOf('\n', 0)
+    while (at !== -1) {
+      const next = at + 1
+      if (++line % LINES_PER_MARK === 0) starts.push(next)
+      at = source.indexOf('\n', next)
+    }
+    return Uint32Array.from(starts)
+  }
+  const newline = /\r\n|[\r\n]/g
   while (newline.test(source)) {
     if (++line % LINES_PER_MARK === 0) starts.push(newline.lastIndex)
   }
@@ -283,7 +428,7 @@ export function openBBCodePages(pages: BBCodePages, source: string, dialect: str
     else if (body >= 0) green = new GreenNode(kind, text, [], leading, trailing, body)
     else {
       const branch = mixed!.branches[-body - 1]
-      green = GreenNode.fromSumTree(kind, text, read(branch, branch.length / STRIDE - 1), leading, trailing)
+      green = GreenNode.fromSumTree(kind, text, read(branch, branch.length / STRIDE - 1), leading, trailing, 0)
       pagedRoots.add(green)
     }
     if (frame?.[1] !== undefined) rememberDeferredFrame(green, frame[0], () => JSON.parse(frame[1]!))
@@ -299,30 +444,47 @@ export function openBBCodePages(pages: BBCodePages, source: string, dialect: str
     const lineBreaks = directory[row + 3] | 0
     const from = directory[row + 4]
     const size = directory[row + 5]
+    const boundaries = directory[row + 7]
+    const kinds = directory[row + 8]
+    const firstBoundary = kinds & 3
+    const lastBoundary = (kinds >>> 2) & 3
+    const blockCount = directory[row + 9]
+    const syntaxFlags = directory[row + 10]
+    const nodeCount = directory[row + 11]
+    const directColors = directory[row + 12]
+    const landmarkCount = directory[row + 13]
     if (height === 0) {
       let items: GreenNode[] | undefined
-      return { height, width, count, lineBreaks, get items() {
-        if (items) return items
-        if (mixed) return items = (JSON.parse(mixed.pages[from] ?? mixed.readPage!(from)) as StoredGreen[]).map(load)
-        pages.ensureWords?.(from, from + size)
-        items = new Array<GreenNode>(size)
-        let offset = directory[row + 6]
-        for (let j = 0; j < size; j++) {
-          const word = words[from + j]
-          const size = word >>> 2
-          const kind = word & 3
-          items[j] = kind === 0
-            ? new GreenNode('paragraph', '', [greenLeaf('text', source.slice(offset, offset + size), size)])
-            : greenLeaf(kind === 1 ? 'spacing' : 'empty_line', '', size)
-          offset += size
-        }
-        return items
-      } }
+      return {
+        height, width, count, lineBreaks, blockCount, nodeCount, landmarkCount, directColors, syntaxFlags,
+        firstBoundary, lastBoundary, boundaries,
+        get items() {
+          if (items) return items
+          if (mixed) return items = (JSON.parse(mixed.pages[from] ?? mixed.readPage!(from)) as StoredGreen[]).map(load)
+          pages.ensureWords?.(from, from + size)
+          items = new Array<GreenNode>(size)
+          let offset = directory[row + 6]
+          for (let j = 0; j < size; j++) {
+            const word = words[from + j]
+            const size = word >>> 2
+            const kind = word & 3
+            items[j] = kind === 0
+              ? new GreenNode('paragraph', '', [greenLeaf('text', source.slice(offset, offset + size), size)])
+              : greenLeaf(kind === 1 ? 'spacing' : 'empty_line', '', size)
+            offset += size
+          }
+          return items
+        },
+      }
     }
     let children: GreenSumNode[] | undefined
-    return { height, width, count, lineBreaks, get children() {
-      return children ??= Array.from({ length: size }, (_, j) => read(directory, from + j))
-    } }
+    return {
+      height, width, count, lineBreaks, blockCount, nodeCount, landmarkCount, directColors, syntaxFlags,
+      firstBoundary, lastBoundary, boundaries,
+      get children() {
+        return children ??= Array.from({ length: size }, (_, j) => read(directory, from + j))
+      },
+    }
   }
   const root = GreenNode.fromSumTree('document', '', read(directory, last / STRIDE))
   rememberPlainDocument(root, mixed?.plain ?? true)

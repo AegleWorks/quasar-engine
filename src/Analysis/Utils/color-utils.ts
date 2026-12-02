@@ -17,9 +17,25 @@ import type { GreenNode } from '../../Syntax/GreenNode'
  * Supports both "=#FF0000" and "#FF0000" formats.
  * Returns null if the node is not a color node or has invalid hex.
  */
+function isHexCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
 export function extractHex(node: GreenNode): string | null {
   if (node.kind !== 'color') return null
-  const text = node.text || ''
+  const text = node.text
+  if (!text) return null
+  // Fast-path: canonical `=#RRGGBB` (99.9% of `[color]` tags) without regex/trim/indexOf.
+  if (text.length === 8 && text.charCodeAt(0) === 61 && text.charCodeAt(1) === 35) {
+    let hasLower = false
+    for (let i = 2; i < 8; i++) {
+      const c = text.charCodeAt(i)
+      if (!isHexCode(c)) return null
+      if (c >= 97) hasLower = true
+    }
+    const hex = text.slice(1)
+    return hasLower ? hex.toUpperCase() : hex
+  }
   const eqIdx = text.indexOf('=')
   const hex = eqIdx >= 0 ? text.slice(eqIdx + 1).trim() : text.trim()
   return /^#[0-9A-Fa-f]{6}$/.test(hex) ? hex.toUpperCase() : null

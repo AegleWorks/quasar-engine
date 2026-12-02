@@ -41,6 +41,8 @@
  */
 
 import { parseBBCode } from '../BBCode/Parser'
+import type { GreenNode } from '../Syntax/GreenNode'
+import type { SourceReader } from '../Source/EditedText'
 import type { AnalysisReport } from '../Analysis/Contracts/AnalysisReport'
 import type { PipelineContext } from '../Analysis/Contracts/PipelineContext'
 import type { TransformationPlan } from '../Analysis/Contracts/Pass'
@@ -118,6 +120,7 @@ export class PaletteRemapPlanner {
   private readonly cacheSize: number
   private readonly planCacheSize: number
   private readonly analyses = new Map<string, CachedAnalysis>()
+  private treeAnalyses = new WeakMap<GreenNode, CachedAnalysis>()
   private analysesRun = 0
   private hits = 0
   private misses = 0
@@ -157,14 +160,51 @@ export class PaletteRemapPlanner {
     return plan
   }
 
+  /**
+   * Plan directly from an already-parsed immutable `GreenNode` + `SourceReader`,
+   * skipping re-parsing and multi-MB string flattening, and reusing per-leaf
+   * `GreenSumLeaf` restyle caches across incremental edits.
+   */
+  planTree(
+    green: GreenNode,
+    source: SourceReader,
+    palette: Palette,
+    options: PaletteRemapOptions = {},
+  ): TransformationPlan {
+    const cached = this.analysisForTree(green, source)
+    const key = planKey(palette, options)
+
+    const memo = cached.plans.get(key)
+    if (memo !== undefined) {
+      this.planHits++
+      return memo
+    }
+
+    const decision = new PaletteRemapDecision(palette, options)
+    const plan = decision.run(cached.report, RESTYLE_CONTEXT)
+
+    cached.plans.set(key, plan)
+    if (cached.plans.size > this.planCacheSize) {
+      const oldest = cached.plans.keys().next().value
+      if (oldest !== undefined) cached.plans.delete(oldest)
+    }
+    return plan
+  }
+
   /** The analysis report for `source`, computed once and reused. */
   report(source: string): AnalysisReport {
     return this.analysisFor(source).report
   }
 
+  /** The analysis report for an already-parsed `GreenNode`, computed once and reused. */
+  reportTree(green: GreenNode, source: SourceReader): AnalysisReport {
+    return this.analysisForTree(green, source).report
+  }
+
   /** Forget every analysed source and every plan. */
   clear(): void {
     this.analyses.clear()
+    this.treeAnalyses = new WeakMap()
     this.analysesRun = 0
     this.hits = 0
     this.misses = 0
@@ -206,6 +246,30 @@ export class PaletteRemapPlanner {
       const oldest = this.analyses.keys().next().value
       if (oldest !== undefined) this.analyses.delete(oldest)
     }
+    return entry
+  }
+
+  private analysisForTree(green: GreenNode, source: SourceReader): CachedAnalysis {
+    const existing = this.treeAnalyses.get(green)
+    if (existing !== undefined) {
+      this.hits++
+      return existing
+    }
+    this.misses++
+    this.analysesRun++
+    const started = performance.now()
+    const contributions = source.length === 0
+      ? []
+      : new RestyleAnalyzer(source).run(green, RESTYLE_CONTEXT)
+    const entry: CachedAnalysis = {
+      report: {
+        contributions: Object.freeze(contributions),
+        passCount: 1,
+        elapsedMs: performance.now() - started,
+      },
+      plans: new Map(),
+    }
+    this.treeAnalyses.set(green, entry)
     return entry
   }
 

@@ -20,8 +20,36 @@
  * before it always was.
  */
 
-import { GreenNode, greenNode } from './GreenNode'
-import { SUM_TREE_THRESHOLD, greenSumReplaceAt, greenSumSplice, greenSumSpliceTree, flattenGreenSumTree } from './ChildSumTree'
+import {
+  GreenNode,
+  GREEN_EXPORT_FLAGS_MASK,
+  GREEN_FLAG_HAS_CROSSING,
+  computeStructuralSelfFlags,
+  greenNode,
+} from './GreenNode'
+import { isCountedBlockKind } from './blockKinds'
+import {
+  SUM_TREE_THRESHOLD,
+  greenSumAt,
+  greenSumReplaceAt,
+  greenSumSplice,
+  greenSumSpliceTree,
+  flattenGreenSumTree,
+  type GreenSumNode,
+} from './ChildSumTree'
+
+function sumTreeSelfFlags(node: GreenNode, nextTree: GreenSumNode): number {
+  let flags =
+    (node.syntaxFlags & GREEN_EXPORT_FLAGS_MASK) |
+    computeStructuralSelfFlags(node.kind, node.text, nextTree.count, nextTree.syntaxFlags, nextTree.directColors, null)
+  if (node.trailingWidth > 0 && nextTree.count > 0) {
+    const last = greenSumAt(nextTree, nextTree.count - 1)
+    if (last !== undefined && last.leadingWidth > 0 && last.trailingWidth === 0) {
+      flags |= GREEN_FLAG_HAS_CROSSING
+    }
+  }
+  return flags
+}
 
 /** One step of the descent from the root to the node being replaced. */
 export interface SpineStep {
@@ -54,7 +82,7 @@ export function spliceGreen(
     const tree = node.sumTree
     if (tree !== null) {
       const nextTree = greenSumReplaceAt(tree, index, current)
-      current = GreenNode.fromSumTree(node.kind, node.text, nextTree, node.leadingWidth, node.trailingWidth)
+      current = GreenNode.fromSumTree(node.kind, node.text, nextTree, node.leadingWidth, node.trailingWidth, sumTreeSelfFlags(node, nextTree))
       onReplace?.(node, current, index)
       continue
     }
@@ -62,10 +90,12 @@ export function spliceGreen(
     const children = new Array<GreenNode>(oldChildren.length)
 
     for (let j = 0; j < oldChildren.length; j++) children[j] = oldChildren[j]
-    const replacedWidth = oldChildren[index].width
+    const replaced = oldChildren[index]
+    const replacedWidth = replaced.width
     children[index] = current
 
     const innerWidth = node.innerWidth - replacedWidth + current.width
+    const innerBlockCount = (node.blockCount - isCountedBlockKind(node.kind)) - replaced.blockCount + current.blockCount
     const delta = current.width - replacedWidth
     current = new GreenNode(
       node.kind,
@@ -76,6 +106,9 @@ export function spliceGreen(
       innerWidth,
       true,
       node.shiftChunkOffsets(index, delta),
+      null,
+      innerBlockCount,
+      node.syntaxFlags & GREEN_EXPORT_FLAGS_MASK,
     )
     onReplace?.(node, current, index)
   }
@@ -118,9 +151,9 @@ export function withChildrenSpliced(
   if (tree !== null) {
     const nextTree = greenSumSplice(tree, from, to, replacement)
     if (nextTree.count < SUM_TREE_THRESHOLD) {
-      return new GreenNode(node.kind, node.text, flattenGreenSumTree(nextTree), node.leadingWidth, node.trailingWidth, nextTree.width, true)
+      return new GreenNode(node.kind, node.text, flattenGreenSumTree(nextTree), node.leadingWidth, node.trailingWidth, nextTree.width, true, null, null, nextTree.blockCount, node.syntaxFlags & GREEN_EXPORT_FLAGS_MASK)
     }
-    return GreenNode.fromSumTree(node.kind, node.text, nextTree, node.leadingWidth, node.trailingWidth)
+    return GreenNode.fromSumTree(node.kind, node.text, nextTree, node.leadingWidth, node.trailingWidth, sumTreeSelfFlags(node, nextTree))
   }
   const old = node.children as readonly GreenNode[]
   const children = new Array<GreenNode>(from + replacement.length + (old.length - to))
@@ -128,20 +161,27 @@ export function withChildrenSpliced(
   let w = 0
   for (let i = 0; i < from; i++) children[w++] = old[i]
   let addedWidth = 0
+  let addedBlocks = 0
   for (let i = 0; i < replacement.length; i++) {
     const r = replacement[i]
     children[w++] = r
     addedWidth += r.width
+    addedBlocks += r.blockCount
   }
   for (let i = to; i < old.length; i++) children[w++] = old[i]
 
   let removedWidth = 0
-  for (let i = from; i < to; i++) removedWidth += old[i].width
+  let removedBlocks = 0
+  for (let i = from; i < to; i++) {
+    removedWidth += old[i].width
+    removedBlocks += old[i].blockCount
+  }
   const innerWidth = node.innerWidth - removedWidth + addedWidth
+  const innerBlockCount = (node.blockCount - isCountedBlockKind(node.kind)) - removedBlocks + addedBlocks
   const sameLength = old.length === children.length && to - from === 1
   const chunkOffsets = sameLength ? node.shiftChunkOffsets(from, addedWidth - removedWidth) : null
 
-  return new GreenNode(node.kind, node.text, children, node.leadingWidth, node.trailingWidth, innerWidth, true, chunkOffsets)
+  return new GreenNode(node.kind, node.text, children, node.leadingWidth, node.trailingWidth, innerWidth, true, chunkOffsets, null, innerBlockCount, node.syntaxFlags & GREEN_EXPORT_FLAGS_MASK)
 }
 
 /** Preserve the branches produced by parsing a wide replacement. */
@@ -149,5 +189,6 @@ export function withFragmentSpliced(node: GreenNode, from: number, to: number, f
   const tree = node.sumTree
   const inserted = fragment.sumTree
   if (!tree || !inserted) return withChildrenSpliced(node, from, to, fragment.children)
-  return GreenNode.fromSumTree(node.kind, node.text, greenSumSpliceTree(tree, from, to, inserted), node.leadingWidth, node.trailingWidth)
+  const nextTree = greenSumSpliceTree(tree, from, to, inserted)
+  return GreenNode.fromSumTree(node.kind, node.text, nextTree, node.leadingWidth, node.trailingWidth, sumTreeSelfFlags(node, nextTree))
 }

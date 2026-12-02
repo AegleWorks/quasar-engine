@@ -16,6 +16,7 @@
 import { GreenNode } from './GreenNode'
 import { invalidateParsedRoot } from './PlainBlocks'
 import {
+  findMaterializedRed,
   flattenRedSumTree,
   redSumAt,
   redSumSlice,
@@ -42,6 +43,24 @@ const NO_CHILDREN: readonly RedNode[] = Object.freeze([])
 export const NO_DIAGNOSTICS: Diagnostic[] = Object.freeze([]) as unknown as Diagnostic[]
 /** The `metadata` of a node that has none. Frozen: replace it, never write into it. */
 export const NO_METADATA: NodeMetadata = Object.freeze({}) as NodeMetadata
+
+/**
+ * Red trees that have had at least one direct Red-level mutation (child list
+ * edit or `bumpVersion()`). Unmutated parsed trees can safely use O(1)
+ * Green-backed passthroughs in `BBCodeExporter`.
+ */
+const mutatedRedTrees = new WeakSet<RedNode>()
+
+export function isRedTreeMutated(node: RedNode): boolean {
+  return node.version !== 1 || mutatedRedTrees.has(node)
+}
+
+function markRedTreeMutated(node: RedNode): void {
+  for (let cur: RedNode | null = node; cur !== null; cur = cur.parent) {
+    if (mutatedRedTrees.has(cur)) break
+    mutatedRedTrees.add(cur)
+  }
+}
 
 // ─── Red Node ──────────────────────────────────────────────────
 
@@ -218,6 +237,11 @@ export class RedNode {
   /** Persistent RedSumTree backing this node when wide, or null. */
   get redTree(): RedSumNode | null {
     return this._redTree
+  }
+
+  /** True when backed by a deferred `RedSumTree` whose children array has not been flattened yet. */
+  get isLazySumTree(): boolean {
+    return this._redTree !== null && this._childrenArr === null
   }
 
   /** Attach a persistent RedSumTree directly (construction-only, O(1)). */
@@ -447,6 +471,11 @@ export class RedNode {
     return this._redTree !== null ? this._redTree.green.count : this._childrenArr!.length
   }
 
+  /** Total content block nodes in this subtree in O(1) (excluding document, spacing, empty_line). */
+  get blockCount(): number {
+    return this.green.blockCount
+  }
+
   // ─── Navigation ──────────────────────────────────────────
 
   childAt(index: number): RedNode | undefined {
@@ -543,12 +572,22 @@ export class RedNode {
     }
   }
 
-  /** Find a descendant by ID */
+  /**
+   * Find a descendant by ID without materializing deferred `RedSumTree`
+   * subtrees or allocating IDs on untouched nodes. A node whose `RedNode` has
+   * never been materialized cannot hold an ID known to any caller.
+   */
   findById(id: NodeId): RedNode | null {
-    if (this.id === id) return this
-    for (const child of this.children) {
-      const found = child.findById(id)
-      if (found) return found
+    if (this._id === id) return this
+    if (this._redTree !== null) {
+      return findMaterializedRed(this._redTree, child => child.findById(id))
+    }
+    const kids = this._childrenArr
+    if (kids !== null) {
+      for (let i = 0; i < kids.length; i++) {
+        const found = kids[i].findById(id)
+        if (found) return found
+      }
     }
     return null
   }
@@ -688,6 +727,7 @@ export class RedNode {
     child._idxCache = this.children.length
     this.ownChildren.push(child)
     this.version++
+    markRedTreeMutated(this)
   }
 
   /**
@@ -712,6 +752,7 @@ export class RedNode {
     this.ownChildren.splice(index, 0, child)
     this.reindexFrom(index)
     this.version++
+    markRedTreeMutated(this)
   }
 
   /**
@@ -726,6 +767,7 @@ export class RedNode {
     removed._idxCache = -1
     this.reindexFrom(idx)
     this.version++
+    markRedTreeMutated(this)
     return removed
   }
 
@@ -740,6 +782,7 @@ export class RedNode {
     newChild._idxCache = idx
     this.ownChildren[idx] = newChild
     this.version++
+    markRedTreeMutated(this)
     return true
   }
 
@@ -749,6 +792,7 @@ export class RedNode {
   bumpVersion(): void {
     this.assertMutating()
     this.version++
+    markRedTreeMutated(this)
   }
 
   // ─── Conversion ──────────────────────────────────────────

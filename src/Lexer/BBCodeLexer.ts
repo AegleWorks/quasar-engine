@@ -169,6 +169,67 @@ function scanNameChars(source: string, from: number, limit: number): number {
 const NAME_LENGTH_MASK = 0x3fff_ffff
 const NAME_HAS_UPPER = 0x4000_0000
 
+/**
+ * Intern the most frequent lowercase BBCode tag names directly from char codes
+ * so hot parses avoid ~1M redundant short `source.slice` allocations.
+ */
+function readLowerTagName(source: string, start: number, len: number): string {
+  if (len === 1) {
+    const c0 = source.charCodeAt(start)
+    if (c0 === 98) return 'b'
+    if (c0 === 105) return 'i'
+    if (c0 === 117) return 'u'
+    if (c0 === 115) return 's'
+    if (c0 === 99) return 'c'
+    if (c0 === 42) return '*'
+    return source.slice(start, start + 1)
+  }
+  if (len === 3) {
+    const c0 = source.charCodeAt(start)
+    if (c0 === 98 && source.charCodeAt(start + 1) === 111 && source.charCodeAt(start + 2) === 120) return 'box'
+    if (c0 === 117 && source.charCodeAt(start + 1) === 114 && source.charCodeAt(start + 2) === 108) return 'url'
+    if (c0 === 105 && source.charCodeAt(start + 1) === 109 && source.charCodeAt(start + 2) === 103) return 'img'
+    return source.slice(start, start + 3)
+  }
+  if (len === 4) {
+    const c0 = source.charCodeAt(start)
+    if (c0 === 115 && source.charCodeAt(start + 1) === 105 && source.charCodeAt(start + 2) === 122 && source.charCodeAt(start + 3) === 101) return 'size'
+    if (c0 === 99 && source.charCodeAt(start + 1) === 111 && source.charCodeAt(start + 2) === 100 && source.charCodeAt(start + 3) === 101) return 'code'
+    if (c0 === 108 && source.charCodeAt(start + 1) === 105 && source.charCodeAt(start + 2) === 115 && source.charCodeAt(start + 3) === 116) return 'list'
+    if (c0 === 98 && source.charCodeAt(start + 1) === 111 && source.charCodeAt(start + 2) === 120 && source.charCodeAt(start + 3) === 119) return 'boxw'
+    return source.slice(start, start + 4)
+  }
+  if (len === 5) {
+    const c0 = source.charCodeAt(start)
+    if (c0 === 99 && source.charCodeAt(start + 1) === 111 && source.charCodeAt(start + 2) === 108 && source.charCodeAt(start + 3) === 111 && source.charCodeAt(start + 4) === 114) return 'color'
+    if (c0 === 113 && source.charCodeAt(start + 1) === 117 && source.charCodeAt(start + 2) === 111 && source.charCodeAt(start + 3) === 116 && source.charCodeAt(start + 4) === 101) return 'quote'
+    return source.slice(start, start + 5)
+  }
+  if (len === 6) {
+    const c0 = source.charCodeAt(start)
+    if (c0 === 99 && source.charCodeAt(start + 1) === 101 && source.charCodeAt(start + 2) === 110 && source.charCodeAt(start + 3) === 116 && source.charCodeAt(start + 4) === 114 && source.charCodeAt(start + 5) === 101) return 'centre'
+    if (c0 === 110 && source.charCodeAt(start + 1) === 111 && source.charCodeAt(start + 2) === 116 && source.charCodeAt(start + 3) === 105 && source.charCodeAt(start + 4) === 99 && source.charCodeAt(start + 5) === 101) return 'notice'
+    return source.slice(start, start + 6)
+  }
+  if (len === 7) {
+    const c0 = source.charCodeAt(start)
+    if (c0 === 104 && source.charCodeAt(start + 1) === 101 && source.charCodeAt(start + 2) === 97 && source.charCodeAt(start + 3) === 100 && source.charCodeAt(start + 4) === 105 && source.charCodeAt(start + 5) === 110 && source.charCodeAt(start + 6) === 103) return 'heading'
+    if (c0 === 115 && source.charCodeAt(start + 1) === 112 && source.charCodeAt(start + 2) === 111 && source.charCodeAt(start + 3) === 105 && source.charCodeAt(start + 4) === 108 && source.charCodeAt(start + 5) === 101 && source.charCodeAt(start + 6) === 114) return 'spoiler'
+    return source.slice(start, start + 7)
+  }
+  return source.slice(start, start + len)
+}
+
+function readTagAttrs(source: string, attrStart: number, closeBracket: number, tagName: string): string {
+  if (attrStart >= closeBracket) return ''
+  // Fast-path: no leading/trailing ASCII whitespace (99.9% of `[color=#...]`, `[box=Title]`, `[url=...]`)
+  if (source.charCodeAt(attrStart) > 32 && source.charCodeAt(closeBracket - 1) > 32) {
+    return source.slice(attrStart, closeBracket)
+  }
+  const rawAttrs = source.slice(attrStart, closeBracket)
+  return TITLE_TAG_SET.has(tagName) ? rawAttrs.trimStart() : rawAttrs.trim()
+}
+
 // ─── Scan ──────────────────────────────────────────────────────
 
 export interface ScanBBCodeOptions {
@@ -181,6 +242,13 @@ export interface ScanBBCodeOptions {
   pairing?: 'quasar' | 'osu'
   /** Resolve balanced brackets against the document when scanning a slice. */
   matchingBracket?: (from: number) => number
+  /**
+   * Streaming zero-allocation mode for single-pass consumers (`parseTokensToGreen`
+   * under `'quasar'` pairing): reuses 4 mutable token objects across `next()`
+   * calls instead of allocating ~2M short-lived token objects per 12M parse.
+   * Callers MUST NOT retain references to returned tokens across `next()`.
+   */
+  reuseToken?: boolean
 }
 
 /**
@@ -324,8 +392,11 @@ export function createBBCodeScanner(source: string, options?: ScanBBCodeOptions)
       noCloseBracketRemains = true
       return -1
     }
-    const nested = source.indexOf('[', from + 1)
-    if (nested === -1 || nested > close) return close
+    if (nextBracket <= from) {
+      nextBracket = source.indexOf('[', from + 1)
+      if (nextBracket === -1) nextBracket = length
+    }
+    if (nextBracket > close) return close
 
     const open: number[] = []
     let result = -1
@@ -362,6 +433,157 @@ export function createBBCodeScanner(source: string, options?: ScanBBCodeOptions)
     // the source, so everything still open is genuinely unmatched.
     for (const unmatched of open) bracketMatch.set(unmatched, -1)
     return result
+  }
+
+  if (options?.reuseToken) {
+    const openTok: BBCodeOpenToken = { kind: 'open', tag: '', attrs: '', start: 0, end: 0 }
+    const closeTok: BBCodeCloseToken = { kind: 'close', tag: '', start: 0, end: 0 }
+    const textTok: BBCodeTextToken = { kind: 'text', value: '', start: 0, end: 0 }
+    const nlTok: BBCodeNewlineToken = { kind: 'newline', value: LF, start: 0, end: 0 }
+    const pendingRaw: BBCodeToken[] = []
+    let pendingHead = 0
+    const isOsu = options.pairing === 'osu'
+    const customMatch = options.matchingBracket
+
+    return {
+      next(): BBCodeToken | null {
+        if (pendingHead < pendingRaw.length) {
+          const t = pendingRaw[pendingHead++]
+          if (pendingHead === pendingRaw.length) {
+            pendingRaw.length = 0
+            pendingHead = 0
+          }
+          return t
+        }
+        if (pos >= length) return null
+
+        const ch = source.charCodeAt(pos)
+        if (ch === CHAR_LF || ch === CHAR_CR) {
+          const start = pos
+          const crlf = ch === CHAR_CR && pos + 1 < length && source.charCodeAt(pos + 1) === CHAR_LF
+          pos += crlf ? 2 : 1
+          nlTok.value = crlf ? CRLF : ch === CHAR_CR ? CR : LF
+          nlTok.start = start
+          nlTok.end = pos
+          return nlTok
+        }
+
+        if (ch === CHAR_BRACKET_OPEN) {
+          const next = source.charCodeAt(pos + 1)
+          if (next !== CHAR_SLASH && !isNameChar(next)) {
+            textTok.value = '['
+            textTok.start = pos
+            textTok.end = ++pos
+            return textTok
+          }
+          if (next === CHAR_SLASH) {
+            const closeBracket = noCloseBracketRemains ? -1 : source.indexOf(']', pos)
+            if (closeBracket === -1) noCloseBracketRemains = true
+            if (closeBracket !== -1) {
+              const nameStart = pos + 2
+              const scanned = scanNameChars(source, nameStart, closeBracket)
+              const nameLength = scanned & NAME_LENGTH_MASK
+              if (nameLength > 0 && nameStart + nameLength === closeBracket) {
+                closeTok.tag = (scanned & NAME_HAS_UPPER) !== 0
+                  ? source.slice(nameStart, closeBracket).toLowerCase()
+                  : readLowerTagName(source, nameStart, nameLength)
+                closeTok.start = pos
+                closeTok.end = closeBracket + 1
+                pos = closeBracket + 1
+                return closeTok
+              }
+            }
+            textTok.value = '['
+            textTok.start = pos
+            textTok.end = ++pos
+            return textTok
+          }
+
+          const flatClose = isOsu && osuFlatAttrStart(source, pos) ? source.indexOf(']', pos) : -1
+          const closeBracket = flatClose !== -1 ? flatClose : (customMatch ? customMatch(pos) : findMatchingBracket(pos))
+          if (closeBracket === -1) {
+            textTok.value = '['
+            textTok.start = pos
+            textTok.end = ++pos
+            return textTok
+          }
+
+          const nameStart = pos + 1
+          const scanned = scanNameChars(source, nameStart, closeBracket)
+          const nameEnd = scanned & NAME_LENGTH_MASK
+
+          if (nameEnd > 0 && !attributeMayNest(source, nameStart + nameEnd, closeBracket)) {
+            let end = pos + 1
+            while (end < length) {
+              const c = source.charCodeAt(end)
+              if (c === CHAR_BRACKET_OPEN || c === CHAR_LF || c === CHAR_CR) break
+              end++
+            }
+            textTok.value = source.slice(pos, end)
+            textTok.start = pos
+            textTok.end = end
+            pos = end
+            return textTok
+          }
+
+          if (nameEnd > 0) {
+            const tagName = (scanned & NAME_HAS_UPPER) !== 0
+              ? source.slice(nameStart, nameStart + nameEnd).toLowerCase()
+              : readLowerTagName(source, nameStart, nameEnd)
+            openTok.tag = tagName
+            openTok.attrs = readTagAttrs(source, nameStart + nameEnd, closeBracket, tagName)
+            openTok.start = pos
+            openTok.end = closeBracket + 1
+            pos = closeBracket + 1
+
+            if (RAW_TAG_SET.has(tagName)) {
+              const endTag = `[/${tagName}]`
+              let closeIdx = lowerOf().indexOf(endTag, pos)
+              if (isOsu && closeIdx === pos) closeIdx = lowerOf().indexOf(endTag, pos + 1)
+              const isolate = closeIdx !== -1
+              if (isolate) {
+                if (closeIdx > pos) {
+                  pendingRaw.push(markRaw({
+                    kind: 'text',
+                    value: source.slice(pos, closeIdx),
+                    start: pos,
+                    end: closeIdx,
+                  }))
+                }
+                pendingRaw.push(markRaw({
+                  kind: 'close',
+                  tag: tagName,
+                  start: closeIdx,
+                  end: closeIdx + endTag.length,
+                }))
+                pos = closeIdx + endTag.length
+              } else if (!isOsu && pos < length) {
+                pendingRaw.push(markRaw({
+                  kind: 'text',
+                  value: source.slice(pos),
+                  start: pos,
+                  end: length,
+                }))
+                pos = length
+              }
+            }
+            return openTok
+          }
+
+          textTok.value = '['
+          textTok.start = pos
+          textTok.end = ++pos
+          return textTok
+        }
+
+        const start = pos
+        pos = nextStop(pos)
+        textTok.value = source.slice(start, pos)
+        textTok.start = start
+        textTok.end = pos
+        return textTok
+      },
+    }
   }
 
   function fill(): void {
@@ -411,8 +633,9 @@ export function createBBCodeScanner(source: string, options?: ScanBBCodeOptions)
             const scanned = scanNameChars(source, nameStart, closeBracket)
             const nameLength = scanned & NAME_LENGTH_MASK
             if (nameLength > 0 && nameStart + nameLength === closeBracket) {
-              const raw = source.slice(nameStart, closeBracket)
-              const tagName = (scanned & NAME_HAS_UPPER) !== 0 ? raw.toLowerCase() : raw
+              const tagName = (scanned & NAME_HAS_UPPER) !== 0
+                ? source.slice(nameStart, closeBracket).toLowerCase()
+                : readLowerTagName(source, nameStart, nameLength)
               tokens.push({
                 kind: 'close',
                 tag: tagName,
@@ -484,10 +707,10 @@ export function createBBCodeScanner(source: string, options?: ScanBBCodeOptions)
 
         if (nameEnd > 0) {
           {
-            const raw = source.slice(nameStart, nameStart + nameEnd)
-            const tagName = (scanned & NAME_HAS_UPPER) !== 0 ? raw.toLowerCase() : raw
-            const rawAttrs = source.slice(nameStart + nameEnd, closeBracket)
-            const attrs = TITLE_TAG_SET.has(tagName) ? rawAttrs.trimStart() : rawAttrs.trim()
+            const tagName = (scanned & NAME_HAS_UPPER) !== 0
+              ? source.slice(nameStart, nameStart + nameEnd).toLowerCase()
+              : readLowerTagName(source, nameStart, nameEnd)
+            const attrs = readTagAttrs(source, nameStart + nameEnd, closeBracket, tagName)
             tokens.push({
               kind: 'open',
               tag: tagName,

@@ -673,12 +673,14 @@ export class DocumentModel {
     changes: readonly TextChange[], baseVersion: number, origin: string, expectedSource?: SourceReader,
   ): boolean {
     if (baseVersion !== this._version || this.applyingChangeBatch) return false
-    let source = this.sourceValue
-    const sources: SourceReader[] = []
+    // Validate sequential bounds and compute the overall change envelope over
+    // the original edits first so invalid batches fail identically.
+    let len = this.sourceValue.length
     let envelope: TextChangeRange | null = null
-    for (const change of changes) {
+    for (let i = 0; i < changes.length; i++) {
+      const change = changes[i]
       if (!Number.isInteger(change.start) || !Number.isInteger(change.end) ||
-        change.start < 0 || change.end < change.start || change.end > source.length) return false
+        change.start < 0 || change.end < change.start || change.end > len) return false
       const end = change.start + change.text.length
       const delta = end - change.end
       envelope = envelope ? {
@@ -686,6 +688,43 @@ export class DocumentModel {
         endOld: envelope.endOld + Math.max(0, change.end - envelope.end),
         end: change.end <= envelope.end ? Math.max(end, envelope.end + delta) : end,
       } : { start: change.start, end, endOld: change.end }
+      len += delta
+    }
+    if (!envelope) return true
+
+    // Coalesce adjacent contiguous typing/backspace/delete edits within the
+    // frame into a single splice so incremental parsing runs once per burst
+    // instead of once per character.
+    const merged: TextChange[] = []
+    for (let i = 0; i < changes.length; i++) {
+      const next = changes[i]
+      const prev = merged.length > 0 ? merged[merged.length - 1] : null
+      if (prev !== null) {
+        const prevEnd = prev.start + prev.text.length
+        if (next.start === prevEnd && next.end === prevEnd) {
+          merged[merged.length - 1] = { start: prev.start, end: prev.end, text: prev.text + next.text }
+          continue
+        }
+        if (next.text.length === 0 && next.end === prevEnd && next.start >= prev.start) {
+          merged[merged.length - 1] = { start: prev.start, end: prev.end, text: prev.text.slice(0, next.start - prev.start) }
+          continue
+        }
+        if (next.text.length === 0 && prev.text.length === 0 && next.end === prev.start) {
+          merged[merged.length - 1] = { start: next.start, end: prev.end, text: '' }
+          continue
+        }
+        if (next.text.length === 0 && prev.text.length === 0 && next.start === prev.start) {
+          merged[merged.length - 1] = { start: prev.start, end: prev.end + (next.end - next.start), text: '' }
+          continue
+        }
+      }
+      merged.push(next)
+    }
+
+    let source = this.sourceValue
+    const sources: SourceReader[] = []
+    for (let i = 0; i < merged.length; i++) {
+      const change = merged[i]
       source = EditedText.replace(source, change.start, change.end, change.text, 256)
       sources.push(source)
     }
@@ -694,23 +733,20 @@ export class DocumentModel {
         if (source.toString() !== expectedSource) return false
       } else {
         if (source.length !== expectedSource.length) return false
-        if (envelope) {
-          const checkStart = envelope.start
-          const checkEnd = envelope.end
-          if (source.slice(checkStart, checkEnd) !== expectedSource.slice(checkStart, checkEnd)) return false
-          if (checkStart > 0 && source.charCodeAt(checkStart - 1) !== expectedSource.charCodeAt(checkStart - 1)) return false
-          if (checkEnd < source.length && source.charCodeAt(checkEnd) !== expectedSource.charCodeAt(checkEnd)) return false
-        }
+        const checkStart = envelope.start
+        const checkEnd = envelope.end
+        if (source.slice(checkStart, checkEnd) !== expectedSource.slice(checkStart, checkEnd)) return false
+        if (checkStart > 0 && source.charCodeAt(checkStart - 1) !== expectedSource.charCodeAt(checkStart - 1)) return false
+        if (checkEnd < source.length && source.charCodeAt(checkEnd) !== expectedSource.charCodeAt(checkEnd)) return false
       }
     }
-    if (!envelope) return true
 
     const oldRoot = this._redRoot
     const oldSource = this.sourceValue
     this.applyingChangeBatch = true
     try {
-      for (let i = 0; i < changes.length; i++) {
-        this.applyExactChange(changes[i], origin, i === changes.length - 1 ? expectedSource ?? sources[i] : sources[i])
+      for (let i = 0; i < merged.length; i++) {
+        this.applyExactChange(merged[i], origin, i === merged.length - 1 ? expectedSource ?? sources[i] : sources[i])
       }
     } catch (error) {
       this.rebuildFor(oldSource.toString())
@@ -1230,16 +1266,16 @@ export class DocumentModel {
       this._analyzedVersion === this._version &&
       this._analysisWindow === null &&
       !this._analysisWindowBroken &&
-      this.semanticAnalyzer.analysisIsCurrent(this._redRoot, this._source)
+      this.semanticAnalyzer.analysisIsCurrent(this._redRoot, this.sourceValue)
     ) {
       return this._lastAnalyzeResult
     }
     const window = this._analysisWindowBroken ? null : this._analysisWindow
     const result =
       (window !== null
-        ? this.semanticAnalyzer.analyzeWindow(this._redRoot, this._source, window)
+        ? this.semanticAnalyzer.analyzeWindow(this._redRoot, this.sourceValue, window)
         : null)
-      ?? this.semanticAnalyzer.analyze(this._redRoot, this._source)
+      ?? this.semanticAnalyzer.analyze(this._redRoot, this.sourceValue)
     // Whatever route it took, the tree is now fully analysed and the next
     // edit starts a fresh window on top of this pass.
     this._analysisWindow = null

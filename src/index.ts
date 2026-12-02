@@ -28,8 +28,25 @@ export { scanBBCode, createBBCodeScanner, type BBCodeTokenCursor, BBCODE_RAW_TAG
 export type { Token, TokenKind, Trivia, TriviaKind } from './Types/tokens'
 
 // ── Green/Red Tree ──
-export { GreenNode, greenNode, greenLeaf } from './Syntax/GreenNode'
-export { RedNode, NO_DIAGNOSTICS, NO_METADATA } from './Syntax/RedNode'
+export {
+  GreenNode,
+  greenNode,
+  greenLeaf,
+  GREEN_FLAG_HAS_CROSSING,
+  GREEN_FLAG_NON_CANONICAL_EXPORT,
+  GREEN_FLAG_HAS_DOLLAR,
+  GREEN_FLAG_HAS_SAME_NAME_NEST,
+  GREEN_FLAG_HAS_NEWLINE,
+  GREEN_FLAG_HAS_MULTILINE_BLOCK,
+  GREEN_FLAG_HAS_SYMBOL,
+  GREEN_FLAG_HAS_FRAGMENT_URL,
+  GREEN_FLAG_HAS_COLOR,
+  GREEN_FLAG_HAS_COLOR_RUN,
+  GREEN_FLAG_HAS_LANDMARK,
+  GREEN_FLAG_LINT_UNCLEAN,
+  GREEN_FLAG_HAS_URL,
+} from './Syntax/GreenNode'
+export { RedNode, NO_DIAGNOSTICS, NO_METADATA, isRedTreeMutated } from './Syntax/RedNode'
 export {
   FlatSyntaxArena,
   FlatNodeKind,
@@ -333,6 +350,7 @@ export {
   bbBlocksToGreenTree,
   bbBlockToGreenNode,
   greenToRedNode,
+  greenToRedNodeReusing,
   tagToNodeKind,
   nodeKindToTag,
   isBlockKind,
@@ -395,6 +413,7 @@ export { htmlStringToGreenTree } from './HTML/HTMLToGreenNode'
 // subpath, which resolves against source rather than `dist` and so breaks for
 // any consumer of the built package.
 export {
+  compileEase,
   ease,
   solveCubicBezierY,
   hslToHex,

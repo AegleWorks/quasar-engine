@@ -53,7 +53,7 @@
  */
 
 import { RedNode } from '../Syntax/RedNode'
-import { GreenNode } from '../Syntax/GreenNode'
+import { GreenNode, GREEN_FLAG_HAS_CROSSING } from '../Syntax/GreenNode'
 import { greenSumFragment } from '../Syntax/ChildSumTree'
 import { hasLiteralFlow, isParsedRoot, isPlainDocument, rememberPlainDocument } from '../Syntax/PlainBlocks'
 import { spliceGreen, withChildrenSpliced, withFragmentSpliced, type SpineStep } from '../Syntax/greenEdit'
@@ -405,6 +405,167 @@ function spliceNestedLiteralLeaf(
   }
 }
 
+/**
+ * O(depth * log_64 C) fast path for inserting a single newline (`\n` or `\r\n`)
+ * strictly inside an existing plain `text` leaf (no `[` / `]`), either inside
+ * a container (`[box]`, `[centre]`, `[quote]`, `[b]`, etc.) or inside a root
+ * `paragraph`.
+ *
+ * Strictly interior (`0 < relStart < node.text.length`) guarantees the inserted
+ * newline cannot coalesce with an adjacent `spacing`/`empty_line`, cannot form
+ * or break any BBCode tag, cannot alter bracket matching, and cannot create a
+ * root hard-break checkpoint (single newline is always `spacing`, never
+ * `empty_line`). Skips lexer, parser, cold `BracketDepthIndex`, and cold
+ * `PendingSpans` completely.
+ */
+function spliceNestedNewline(
+  root: GreenNode,
+  change: TextChange,
+  removedText: string,
+  delta: number,
+): { green: GreenNode; blockSplice: BlockSplice; window: SourceSpan; parseMs: number } | null {
+  if (change.start !== change.end || removedText.length !== 0) return null
+  if (change.text !== '\n' && change.text !== '\r\n') return null
+  if (root.childCount === 0 || isDeferredFrameSpine(root)) return null
+
+  const spine: SpineStep[] = []
+  const path: number[] = []
+  let node = root
+  let nodeStart = 0
+
+  while (node.childCount > 0) {
+    if (spine.length >= 64 || isDeferredFrameSpine(node)) return null
+    if (node.kind === 'code') return null
+    const innerStart = nodeStart + node.leadingWidth
+    const innerEnd = nodeStart + node.width - node.trailingWidth
+    if (change.start < innerStart || change.end > innerEnd) return null
+
+    const rel = change.start - innerStart
+    const hit = node.findChildAtRelOffset(rel)
+    const idx = hit.index
+    const childStart = innerStart + hit.offset
+    const child = node.childAt(idx)
+    if (!child) return null
+    const childEnd = childStart + child.width
+    if (change.start < childStart || change.end > childEnd) return null
+
+    spine.push({ node, index: idx })
+    path.push(idx)
+    node = child
+    nodeStart = childStart
+  }
+
+  if (spine.length < 2) return null
+  const parentStep = spine[spine.length - 1]
+  const parent = parentStep.node
+  const parentIdx = parentStep.index
+
+  // Second (or subsequent) consecutive Enter right after an existing `spacing`
+  // or `empty_line` inside a container always appends an `empty_line` leaf.
+  const atAfterNewline =
+    (node.kind === 'spacing' || node.kind === 'empty_line') && change.start === nodeStart + node.width
+  const atStartAfterNewline =
+    node.kind === 'text' &&
+    change.start === nodeStart &&
+    parentIdx > 0 &&
+    (parent.childAt(parentIdx - 1)?.kind === 'spacing' || parent.childAt(parentIdx - 1)?.kind === 'empty_line')
+  if ((atAfterNewline || atStartAfterNewline) && parent.kind !== 'paragraph' && parent.kind !== 'document') {
+    const insertAt = atAfterNewline ? parentIdx + 1 : parentIdx
+    const emptyLeaf = new GreenNode('empty_line', '', undefined, 0, 0, change.text.length)
+    const newParent = withChildrenSpliced(parent, insertAt, insertAt, [emptyLeaf])
+    recordExactGreenSplice(newParent, parent, { from: insertAt, oldTo: insertAt, newTo: insertAt + 1 })
+    const seamOff = parent.childStartOffset(insertAt)
+    copyFrame(parent, newParent, seamOff, seamOff, delta)
+    const upperSpine = spine.slice(0, -1)
+    const green = spliceGreen(upperSpine, newParent, (old, next, index) => {
+      recordExactGreenSplice(next, old, { from: index, oldTo: index + 1, newTo: index + 1 })
+      copyFrame(old, next, old.childStartOffset(index), old.childStartOffset(index + 1), delta)
+    })
+    if (isPlainDocument(root)) rememberPlainDocument(green)
+    const top = path[0]
+    const blockSplice: BlockSplice = {
+      from: top,
+      oldTo: top + 1,
+      newTo: top + 1,
+      children: spine.length === 2
+        ? { from: insertAt, oldTo: insertAt, newTo: insertAt + 1 }
+        : { from: path[1], oldTo: path[1] + 1, newTo: path[1] + 1 },
+    }
+    return {
+      green,
+      blockSplice,
+      window: { start: change.start, end: change.start + delta },
+      parseMs: 0,
+    }
+  }
+
+  if (node.kind !== 'text' || node.leadingWidth !== 0 || node.trailingWidth !== 0) return null
+  if (node.text.length !== node.width) return null
+  if (node.text.includes('[') || node.text.includes(']')) return null
+
+  const relStart = change.start - nodeStart
+  if (relStart <= 0 || relStart >= node.text.length) return null
+
+  const leftText = node.text.slice(0, relStart)
+  const rightText = node.text.slice(relStart)
+  const leftLeaf = new GreenNode('text', leftText, undefined, 0, 0, leftText.length)
+  const spacingLeaf = new GreenNode('spacing', '', undefined, 0, 0, change.text.length)
+  const rightLeaf = new GreenNode('text', rightText, undefined, 0, 0, rightText.length)
+
+  if (parent.kind === 'paragraph') {
+    if (spine.length !== 2 || spine[0].node !== root || frameIndex(parent)) return null
+    const oldKids = parent.children as readonly GreenNode[]
+    const leftKids: GreenNode[] = []
+    for (let i = 0; i < parentIdx; i++) leftKids.push(oldKids[i])
+    leftKids.push(leftLeaf)
+    const rightKids: GreenNode[] = [rightLeaf]
+    for (let i = parentIdx + 1; i < oldKids.length; i++) rightKids.push(oldKids[i])
+
+    const leftPara = new GreenNode('paragraph', '', leftKids)
+    const rightPara = new GreenNode('paragraph', '', rightKids)
+    const topIdx = path[0]
+    const green = withChildrenSpliced(root, topIdx, topIdx + 1, [leftPara, spacingLeaf, rightPara])
+    recordExactGreenSplice(green, root, { from: topIdx, oldTo: topIdx + 1, newTo: topIdx + 3 })
+    copyFrame(root, green, root.childStartOffset(topIdx), root.childStartOffset(topIdx + 1), delta)
+    if (isPlainDocument(root)) rememberPlainDocument(green)
+    return {
+      green,
+      blockSplice: { from: topIdx, oldTo: topIdx + 1, newTo: topIdx + 3 },
+      window: { start: nodeStart, end: nodeStart + node.width + delta },
+      parseMs: 0,
+    }
+  }
+
+  if (parent.kind === 'document') return null
+
+  const newParent = withChildrenSpliced(parent, parentIdx, parentIdx + 1, [leftLeaf, spacingLeaf, rightLeaf])
+  recordExactGreenSplice(newParent, parent, { from: parentIdx, oldTo: parentIdx + 1, newTo: parentIdx + 3 })
+  copyFrame(parent, newParent, parent.childStartOffset(parentIdx), parent.childStartOffset(parentIdx + 1), delta)
+
+  const upperSpine = spine.slice(0, -1)
+  const green = spliceGreen(upperSpine, newParent, (old, next, index) => {
+    recordExactGreenSplice(next, old, { from: index, oldTo: index + 1, newTo: index + 1 })
+    copyFrame(old, next, old.childStartOffset(index), old.childStartOffset(index + 1), delta)
+  })
+  if (isPlainDocument(root)) rememberPlainDocument(green)
+
+  const top = path[0]
+  const blockSplice: BlockSplice = {
+    from: top,
+    oldTo: top + 1,
+    newTo: top + 1,
+    children: spine.length === 2
+      ? { from: parentIdx, oldTo: parentIdx + 1, newTo: parentIdx + 3 }
+      : { from: path[1], oldTo: path[1] + 1, newTo: path[1] + 1 },
+  }
+  return {
+    green,
+    blockSplice,
+    window: { start: nodeStart, end: nodeStart + node.width + delta },
+    parseMs: 0,
+  }
+}
+
 /** A literal edit within the paragraph, including an append at its closing seam. */
 function spliceLiteralParagraph(root: GreenNode, change: TextChange, removed: string) {
   if (!Number.isInteger(change.start) || !Number.isInteger(change.end) || change.end < change.start ||
@@ -735,7 +896,8 @@ function pendingAutoClosePreserved(
   from: number,
   to: number,
   region: GreenNode,
-  pending: PendingSpans,
+  hasAnyCrossing: boolean,
+  getPending: () => PendingSpans,
   windowStart: number,
   windowEndOld: number,
   ancestorKinds: ReadonlySet<string>,
@@ -750,12 +912,20 @@ function pendingAutoClosePreserved(
   for (const kind of before.chain) kinds.add(kind)
   for (const kind of after.chain) kinds.add(kind)
 
+  let pending: PendingSpans | null = null
   for (const kind of kinds) {
     const b = before.chain.has(kind) ? 'add' : before.last.get(kind) ?? 'none'
     const a = after.chain.has(kind) ? 'add' : after.last.get(kind) ?? 'none'
     if (b === a) continue
     // `del` and `none` are the same function on a name that was not pending.
-    if (b !== 'add' && a !== 'add' && !pending.covers(kind, windowStart)) continue
+    // When `hasAnyCrossing` is false, no crossing exists anywhere in the
+    // document so `pending.covers(...)` is guaranteed false in O(1).
+    if (b !== 'add' && a !== 'add') {
+      if (!hasAnyCrossing) continue
+      pending ??= getPending()
+      if (!pending.covers(kind, windowStart)) continue
+    }
+    pending ??= getPending()
     // `autoClosed` is read in two places: (1) an ancestor of the same `kind`
     // closing later (`Parser.ts` checks `autoClosed` before popping outer
     // ancestors), and (2) an orphan `[/tag]` before the next `[tag]` retires it.
@@ -1692,12 +1862,13 @@ export class IncrementalParser {
           }
         }
       }
-      // Fast path for non-bracket, non-newline edits strictly inside a plain text
-      // leaf (plain top-level paragraph OR arbitrarily nested inside rich tags):
+      // Fast path for non-bracket edits strictly inside a plain text leaf
+      // (plain top-level paragraph, arbitrarily nested prose, or single Enter):
       // O(depth * log_64 C), zero lexer/parser work, zero cold BracketIndex build.
       const literalLeaf =
         spliceLiteralParagraph(oldGreen, change, removedText) ??
-        spliceNestedLiteralLeaf(oldGreen, change, removedText, delta)
+        spliceNestedLiteralLeaf(oldGreen, change, removedText, delta) ??
+        spliceNestedNewline(oldGreen, change, removedText, delta)
       if (literalLeaf) {
         const { green, blockSplice, window, parseMs } = literalLeaf
         if (registryVersion !== undefined && this.frameVersions.get(oldGreen) === registryVersion) {
@@ -1896,15 +2067,19 @@ export class IncrementalParser {
         break
       }
 
-      // Measured on the OLD tree, which is the one the incoming set is a fact
-      // about; the guard below is what keeps the answer true of the new one.
-      // Both guards want it, so it is settled before either runs.
-      if (this.pendingRoot !== oldGreen) {
-        this.pendingSpans = collectPendingSpans(oldGreen)
-        this.pendingRoot = oldGreen
+      // Lazily measure pending auto-closed spans on the OLD tree only when an
+      // edit actually has a stray closing tag or changes an auto-close profile
+      // in a tree that actually contains crossings. Avoids a ~95 ms full-tree
+      // walk on the first structural edit of a 12M doc.
+      const hasAnyCrossing = (oldGreen.syntaxFlags & GREEN_FLAG_HAS_CROSSING) !== 0
+      const getPending = (): PendingSpans => {
+        if (this.pendingRoot !== oldGreen) {
+          this.pendingSpans = collectPendingSpans(oldGreen)
+          this.pendingRoot = oldGreen
+        }
+        return this.pendingSpans
       }
-      const spans = this.pendingSpans
-      const pendingKind = (kind: string): boolean => spans.covers(kind, windowStart)
+      const pendingKind = (kind: string): boolean => hasAnyCrossing && getPending().covers(kind, windowStart)
 
       const parentChildCount = parent.childCount
       const reachesEnd = to === parentChildCount
@@ -1934,7 +2109,7 @@ export class IncrementalParser {
       const relaxedAdds: Array<{ kind: string; end: number }> = []
       const relaxedRemovals: string[] = []
       if (!nothingAfter && !pendingAutoClosePreserved(
-        parent.sliceChildren(from, to), 0, to - from, parsedRegion, spans, windowStart, windowEnd,
+        parent.sliceChildren(from, to), 0, to - from, parsedRegion, hasAnyCrossing, getPending, windowStart, windowEnd,
         ancestorKinds, relaxedAdds, relaxedRemovals,
       )) {
         failure ??= { reason: 'pending-auto-close' }
@@ -1942,14 +2117,16 @@ export class IncrementalParser {
         wasted += region.length
         continue
       }
-      const bornOrphans = new Map<string, number[]>()
-      const bornOpeners = new Map<string, number[]>()
-      const bornSpans = pendingSpansOf(parsedRegion, windowStart, windowEnd + delta, bornOrphans, bornOpeners)
-      carriedSpans = this.pendingSpans.shifted(
-        windowStart, windowEnd, delta, bornSpans, bornOrphans, bornOpeners,
-        relaxedAdds.length > 0 ? relaxedAdds : undefined,
-        relaxedRemovals.length > 0 ? relaxedRemovals : undefined,
-      )
+      if (this.pendingRoot === oldGreen) {
+        const bornOrphans = new Map<string, number[]>()
+        const bornOpeners = new Map<string, number[]>()
+        const bornSpans = pendingSpansOf(parsedRegion, windowStart, windowEnd + delta, bornOrphans, bornOpeners)
+        carriedSpans = this.pendingSpans.shifted(
+          windowStart, windowEnd, delta, bornSpans, bornOrphans, bornOpeners,
+          relaxedAdds.length > 0 ? relaxedAdds : undefined,
+          relaxedRemovals.length > 0 ? relaxedRemovals : undefined,
+        )
+      }
 
       // No rebasing step: the parsed region has widths, not offsets, so it is
       // already correct wherever it ends up. Trim boundary siblings whose green

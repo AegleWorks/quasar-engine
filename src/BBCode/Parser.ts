@@ -24,7 +24,14 @@
  * - Single newlines between inline content = ignored (CSS handles spacing)
  */
 
-import { GreenNode, greenNode, greenLeaf } from '../Syntax/GreenNode'
+import {
+  GreenNode,
+  GREEN_FLAG_HAS_DOLLAR,
+  GREEN_FLAG_HAS_SAME_NAME_NEST,
+  GREEN_FLAG_NON_CANONICAL_EXPORT,
+  greenNodeOwned,
+  greenLeaf,
+} from '../Syntax/GreenNode'
 import type { SourceReader } from '../Source/EditedText'
 import type { NodeKind } from '../Types/core'
 import { GreenNodePool } from '../Syntax/GreenNodePool'
@@ -34,6 +41,168 @@ import { createBBCodeScanner, isRawBBCodeToken } from '../Lexer/BBCodeLexer'
 import { FRAME_CHECKPOINT_DISTANCE, rememberFrame, rememberNeutralTag, type FrameCheckpoint, type FrameResume } from './FrameCheckpoints'
 import { isBlockKind } from './BBCodeToGreenNode'
 import { applyOsuPairing, type OsuListCarrier, type OsuTitleEvent } from '../Osu/osuPairing'
+
+const EMPTY_OVERFLOW: readonly (readonly [tag: string, count: number])[] = Object.freeze([])
+
+function exactTagAt(source: SourceReader, at: number, tag: string): boolean {
+  const len = tag.length
+  if (len === 1) return source.charCodeAt(at) === tag.charCodeAt(0)
+  if (len === 3) {
+    return (
+      source.charCodeAt(at) === tag.charCodeAt(0) &&
+      source.charCodeAt(at + 1) === tag.charCodeAt(1) &&
+      source.charCodeAt(at + 2) === tag.charCodeAt(2)
+    )
+  }
+  for (let i = 0; i < len; i++) {
+    if (source.charCodeAt(at + i) !== tag.charCodeAt(i)) return false
+  }
+  return true
+}
+
+function isHexDigitCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+/**
+ * Compute O(1) export-passthrough syntax flags for a closed BBCode tag frame.
+ * Sets `GREEN_FLAG_NON_CANONICAL_EXPORT` whenever `BBCodeExporter` could emit
+ * even a single byte different from `source.slice(openStart, closeEnd)`.
+ */
+function frameExportFlags(
+  kind: string,
+  tag: string,
+  attrs: string,
+  leadingWidth: number,
+  trailingWidth: number,
+  openStart: number,
+  closeStart: number,
+  source: SourceReader,
+  ancestors: readonly { kind: string }[],
+): number {
+  let flags = attrs.length > 0 && attrs.indexOf('$') !== -1 ? GREEN_FLAG_HAS_DOLLAR : 0
+  const depth = ancestors.length
+  if (depth > 0) {
+    for (let i = 0; i < depth; i++) {
+      if (ancestors[i].kind === kind) {
+        flags |= GREEN_FLAG_HAS_SAME_NAME_NEST
+        break
+      }
+    }
+  }
+  if (trailingWidth <= 0 || openStart < 0 || closeStart < 0) {
+    return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+  }
+
+  let canon: string | null = null
+  let allowAttr = false
+  switch (kind) {
+    case 'bold': canon = 'b'; break
+    case 'italic': canon = 'i'; break
+    case 'underline': canon = 'u'; break
+    case 'strikethrough': canon = 's'; break
+    case 'center': canon = 'centre'; break
+    case 'left': canon = 'left'; break
+    case 'right': canon = 'right'; break
+    case 'quote': canon = 'quote'; break
+    case 'notice': canon = 'notice'; break
+    case 'spoiler': canon = 'spoiler'; break
+    case 'heading': canon = 'heading'; break
+    case 'code': canon = 'code'; break
+    case 'inline_code': canon = 'c'; break
+    case 'list': canon = 'list'; break
+    case 'box': canon = 'box'; allowAttr = true; break
+    case 'color': canon = 'color'; allowAttr = true; break
+    case 'url': canon = 'url'; allowAttr = true; break
+    case 'font_size': canon = 'size'; allowAttr = true; break
+    default:
+      return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+  }
+
+  if (
+    tag !== canon ||
+    trailingWidth !== canon.length + 3 ||
+    source.charCodeAt(openStart) !== 91 ||
+    !exactTagAt(source, openStart + 1, canon) ||
+    source.charCodeAt(closeStart) !== 91 ||
+    source.charCodeAt(closeStart + 1) !== 47 ||
+    !exactTagAt(source, closeStart + 2, canon) ||
+    source.charCodeAt(closeStart + 2 + canon.length) !== 93
+  ) {
+    return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+  }
+
+  if (!allowAttr) {
+    if (attrs.length !== 0 || leadingWidth !== canon.length + 2) {
+      return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+    }
+    return flags
+  }
+
+  if (kind === 'box') {
+    if (attrs.length === 0) {
+      return leadingWidth === 5 ? flags : flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+    }
+    if (
+      attrs.length <= 1 ||
+      attrs.charCodeAt(0) !== 61 ||
+      leadingWidth !== 5 + attrs.length ||
+      attrs.charCodeAt(1) === 34 ||
+      attrs.charCodeAt(1) === 39 ||
+      attrs.indexOf(':') !== -1 ||
+      attrs.indexOf('[') !== -1
+    ) {
+      return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+    }
+    return flags
+  }
+
+  if (kind === 'color') {
+    if (
+      attrs.length !== 8 ||
+      leadingWidth !== 15 ||
+      attrs.charCodeAt(0) !== 61 ||
+      attrs.charCodeAt(1) !== 35 ||
+      !isHexDigitCode(attrs.charCodeAt(2)) ||
+      !isHexDigitCode(attrs.charCodeAt(3)) ||
+      !isHexDigitCode(attrs.charCodeAt(4)) ||
+      !isHexDigitCode(attrs.charCodeAt(5)) ||
+      !isHexDigitCode(attrs.charCodeAt(6)) ||
+      !isHexDigitCode(attrs.charCodeAt(7))
+    ) {
+      return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+    }
+    return flags
+  }
+
+  if (kind === 'url') {
+    if (
+      attrs.length <= 1 ||
+      attrs.charCodeAt(0) !== 61 ||
+      leadingWidth !== 5 + attrs.length ||
+      attrs.charCodeAt(1) === 34 ||
+      attrs.charCodeAt(1) === 39 ||
+      attrs.charCodeAt(1) === 32 ||
+      attrs.charCodeAt(attrs.length - 1) === 32
+    ) {
+      return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+    }
+    return flags
+  }
+
+  // font_size: canonical only within osu! safe clamp range [50, 150]
+  if (attrs.length < 3 || attrs.length > 4 || attrs.charCodeAt(0) !== 61 || leadingWidth !== 6 + attrs.length) {
+    return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+  }
+  let val = 0
+  for (let i = 1; i < attrs.length; i++) {
+    const c = attrs.charCodeAt(i)
+    if (c < 48 || c > 57) return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+    val = val * 10 + (c - 48)
+  }
+  if (val < 50 || val > 150) return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
+  return flags
+}
 
 // ─── Main entry point ──────────────────────────────────────────
 
@@ -201,7 +370,11 @@ export function parseTokensToGreen(
   let listHeadItems: Map<number, OsuListCarrier> | undefined
   if (options.pairing === 'osu') {
     if (options.osuPrePaired) {
-      next = Array.isArray(input) ? arrayCursor(input) : () => input.next()
+      next = Array.isArray(input)
+        ? arrayCursor(input)
+        : Object.getPrototypeOf(input) === Object.prototype
+          ? input.next
+          : () => input.next()
       titleEvents = options.osuPrePaired.titleEvents?.size ? options.osuPrePaired.titleEvents : undefined
       listCarriers = options.osuPrePaired.listCarriers?.size ? options.osuPrePaired.listCarriers : undefined
       listHeadItems = options.osuPrePaired.listHeadItems?.size ? options.osuPrePaired.listHeadItems : undefined
@@ -219,7 +392,11 @@ export function parseTokensToGreen(
       listHeadItems = headItems.size > 0 ? headItems : undefined
     }
   } else {
-    next = Array.isArray(input) ? arrayCursor(input) : () => input.next();
+    next = Array.isArray(input)
+      ? arrayCursor(input)
+      : Object.getPrototypeOf(input) === Object.prototype
+        ? input.next
+        : () => input.next()
   }
   const root: GreenNode[] = []
   /**
@@ -293,6 +470,8 @@ export function parseTokensToGreen(
     leadingWidth: number
     contentStart?: number
     points?: FrameCheckpoint[]
+    /** Absolute source offset of the most recent checkpoint recorded on this frame (fast-path guard). */
+    lastCp?: number
     resumed?: boolean
     /**
      * `pairing: 'osu'` only. True once a crossing closer has consumed this
@@ -329,6 +508,10 @@ export function parseTokensToGreen(
     points: resume!.points,
   }]
 
+  let nextRootCp = rootPoints && rootPoints.length > 0
+    ? rootPoints[rootPoints.length - 1].offset + (resume ? 24 : FRAME_CHECKPOINT_DISTANCE)
+    : 0
+
   function checkpoint(offset: number, itemBoundary = false): void {
     const top = stack[stack.length - 1]
     if (top?.tag === 'code') return
@@ -342,7 +525,14 @@ export function parseTokensToGreen(
     const points = top ? top.points ??= [] : rootPoints!
     const previous = points[points.length - 1]
     if (previous && relative - previous.offset < distance) return
-    points.push({ offset: relative, autoClosed: getAutoClosedSnapshot(), overflow: [...overflow], itemBoundary })
+    points.push({
+      offset: relative,
+      autoClosed: getAutoClosedSnapshot(),
+      overflow: overflow.size === 0 ? EMPTY_OVERFLOW : [...overflow],
+      itemBoundary,
+    })
+    if (top) top.lastCp = offset
+    else nextRootCp = offset + (resume ? 24 : FRAME_CHECKPOINT_DISTANCE)
   }
 
   /**
@@ -358,11 +548,12 @@ export function parseTokensToGreen(
     children: GreenNode[],
     leadingWidth: number = 0,
     trailingWidth: number = 0,
+    selfSyntaxFlags: number = -1,
   ): GreenNode {
     if (interner) {
       return interner.internNode(kind, text, children, leadingWidth, trailingWidth)
     }
-    return greenNode(kind, text, children, leadingWidth, trailingWidth)
+    return greenNodeOwned(kind, text, children, leadingWidth, trailingWidth, 0, selfSyntaxFlags)
   }
 
   /** Create a token. `width` defaults to the text's own length. */
@@ -402,24 +593,42 @@ export function parseTokensToGreen(
       attrs: string
       children: GreenNode[]
       leadingWidth: number
+      contentStart?: number
       bodyClosed?: boolean
       tailChildren?: GreenNode[]
       points?: FrameCheckpoint[]
       resumed?: boolean
     },
     trailingWidth: number,
+    closeStart: number = -1,
   ): GreenNode {
     if (overflow.size > 0) overflow.clear()
-    const children = frame.bodyClosed && frame.tailChildren && frame.tailChildren.length > 0
-      ? [...frame.children, createNode('box_tail', '', frame.tailChildren, 0, 0)]
+    const hasTail = Boolean(frame.bodyClosed && frame.tailChildren && frame.tailChildren.length > 0)
+    const children = hasTail
+      ? [...frame.children, createNode('box_tail', '', frame.tailChildren!, 0, 0)]
       : frame.children
     if (frame.resumed) closedResumeFrame = true
+    const openStart = frame.contentStart !== undefined ? frame.contentStart - frame.leadingWidth : -1
+    const selfFlags = hasTail || frame.bodyClosed
+      ? GREEN_FLAG_NON_CANONICAL_EXPORT
+      : frameExportFlags(
+          frame.kind,
+          frame.tag,
+          frame.attrs,
+          frame.leadingWidth,
+          trailingWidth,
+          openStart,
+          closeStart,
+          source,
+          stack,
+        )
     const green = createNode(
       frame.kind,
       frame.attrs,
       children,
       frame.leadingWidth,
       trailingWidth,
+      selfFlags,
     )
     if (captureFrames && (green.innerWidth >= 128 || (frame.points?.length ?? 0) >= 2)) {
       rememberFrame(green, frame.tag, frame.points)
@@ -582,7 +791,7 @@ export function parseTokensToGreen(
         // This frame's own units are fully spent — it closes now, whether
         // that is its OWN matching closer (`clean`) or a crossing one.
         stack.pop()
-        currentBucket().push(closeFrame(top, clean && top === top0 ? closeWidth : 0))
+        currentBucket().push(closeFrame(top, clean && top === top0 ? closeWidth : 0, clean && top === top0 ? tokStart : -1))
       } else if (titlePhase) {
         // Sólo alcanzable en el título de un `box`/`spoilerbox`: sus dos
         // unidades aún no tienen cuerpo, y la primera que cierra un `</div>`
@@ -808,7 +1017,7 @@ export function parseTokensToGreen(
       }
       // STRICT MODE: Only match the very top of the stack.
       if (stack.length > 0 && stack[stack.length - 1].tag === tok.tag) {
-        addToParent(closeFrame(stack.pop()!, closeWidth))
+        addToParent(closeFrame(stack.pop()!, closeWidth, tok.start))
       } else {
         // Strict Mode Mismatch: Emit an 'error' node with the raw tag as child
         const expected = stack.length > 0 ? stack[stack.length - 1].tag : 'nothing'
@@ -876,7 +1085,7 @@ export function parseTokensToGreen(
         }
 
         // Close the matched tag itself — this one does own the delimiter.
-        addToParent(closeFrame(stack.pop()!, closeWidth))
+        addToParent(closeFrame(stack.pop()!, closeWidth, tok.start))
         // Las etiquetas que se cerraron solas quedan pendientes en el nivel
         // que ha quedado abierto tras cerrar esta.
         for (const tag of autoClosedHere) autoClosed.add(tag)
@@ -913,15 +1122,31 @@ export function parseTokensToGreen(
     }
   }
 
+  const canCheckpointAt = (offset: number): boolean => {
+    const depth = stack.length
+    if (depth === 0) return offset >= nextRootCp
+    if (resume) return true
+    const top = stack[depth - 1]
+    const base = top.lastCp ?? top.contentStart ?? 0
+    return offset - base >= (depth >= 64 ? 128 : FRAME_CHECKPOINT_DISTANCE)
+  }
+
   let tok = next()
   while (tok !== null) {
-    if (captureFrames && source.charCodeAt(tok.start) === 91 && !isRawBBCodeToken(tok) &&
-      !(tok.kind === 'open' && tok.tag === '*' && stack[stack.length - 1]?.tag === '*')) checkpoint(tok.start)
+    if (
+      captureFrames &&
+      canCheckpointAt(tok.start) &&
+      (tok.kind === 'open' || tok.kind === 'close' || (tok.kind === 'text' && tok.value.charCodeAt(0) === 91)) &&
+      (tok.kind === 'open' || !isRawBBCodeToken(tok)) &&
+      !(tok.kind === 'open' && tok.tag === '*' && stack[stack.length - 1]?.tag === '*')
+    ) {
+      checkpoint(tok.start)
+    }
 
     // ── Newline token(s) ─────────────────────────────────────
     if (tok.kind === 'newline') {
       // The first newline in a run has a different kind from the rest.
-      if (captureFrames) checkpoint(tok.start)
+      if (captureFrames && canCheckpointAt(tok.start)) checkpoint(tok.start)
       // Count consecutive newlines and emit semantic nodes.
       // NO SUPPRESSION for inline context — the tree must preserve
       // ALL source information. The HTMLRenderer handles inline-safe
@@ -1108,5 +1333,9 @@ export function breaksParagraph(kind: string): boolean {
  *   const tree = parseBBCode('[b]Hello[/b]')
  */
 export function parseBBCode(source: string, options: ParseOptions = {}): GreenNode {
-  return parseTokensToGreen(createBBCodeScanner(source, { pairing: options.pairing }), source, options)
+  return parseTokensToGreen(
+    createBBCodeScanner(source, { pairing: options.pairing, reuseToken: options.pairing !== 'osu' }),
+    source,
+    options,
+  )
 }

@@ -187,8 +187,8 @@ export class AnchorSet {
     return this._text.slice(anchor.start, anchor.end)
   }
 
-  /** One edit, in the coordinates of the current text. */
-  applyChange(edit: TextEdit, resultingText?: SourceReader): void {
+  /** One edit, in the coordinates of the current text. Returns true if any anchor moved or was deleted. */
+  applyChange(edit: TextEdit, resultingText?: SourceReader): boolean {
     if (!(0 <= edit.start && edit.start <= edit.end && edit.end <= this._text.length)) {
       throw new RangeError(`edit [${edit.start}, ${edit.end}) is outside the text (length ${this._text.length})`)
     }
@@ -198,28 +198,73 @@ export class AnchorSet {
       : typeof this._text === 'string' && this._text.length < 4096
         ? this._text.slice(0, edit.start) + edit.text + this._text.slice(edit.end)
         : EditedText.replace(this._text, edit.start, edit.end, edit.text)
-    if (this.anchors.size > 0) this.mapAll(edit)
+    return this.anchors.size > 0 ? this.mapAll(edit) : false
+  }
+
+  /**
+   * Apply exact edits from a document revision without diffing or materializing
+   * multi-megabyte `EditedText` readers. Returns true if any anchor changed.
+   */
+  applyEdits(
+    edits: readonly { start: number; deleteCount: number; insert: string }[],
+    resultingText: SourceReader,
+    previous?: SourceReader,
+  ): boolean {
+    if (resultingText === this._text) return false
+    if (this.anchors.size === 0) {
+      this._text = resultingText
+      return false
+    }
+    if (edits.length === 0 || (previous !== undefined && previous !== this._text)) {
+      return this.updateText(resultingText)
+    }
+    const ordered = edits.length > 1 ? [...edits].sort((a, b) => b.start - a.start) : edits
+    const lastIdx = ordered.length - 1
+    let changed = false
+    try {
+      for (let i = 0; i <= lastIdx; i++) {
+        const e = ordered[i]!
+        if (this.applyChange(
+          { start: e.start, end: e.start + e.deleteCount, text: e.insert },
+          i === lastIdx ? resultingText : undefined,
+        )) {
+          changed = true
+        }
+      }
+      if (this._text !== resultingText) {
+        if (this.updateText(resultingText)) changed = true
+      }
+    } catch {
+      if (this.updateText(resultingText)) changed = true
+    }
+    return changed
   }
 
   /**
    * The text as it is now, whatever happened to it. Found as one edit by
    * {@link diffText}; see the plan's *Known limit* for what that cannot tell.
+   * Returns true if any anchor moved or was deleted.
    */
-  updateText(text: SourceReader): void {
-    if (text === this._text) return
+  updateText(text: SourceReader): boolean {
+    if (text === this._text) return false
     if (this.anchors.size === 0) {
       this._text = text
-      return
+      return false
     }
     const edit = diffText(this._text.toString(), text.toString())
     this._text = text
-    if (edit) this.mapAll(edit)
+    return edit ? this.mapAll(edit) : false
   }
 
-  private mapAll(edit: TextEdit): void {
+  private mapAll(edit: TextEdit): boolean {
+    let changed = false
     for (const [id, anchor] of this.anchors) {
       const mapped = mapAnchor(anchor, edit)
-      if (mapped !== anchor) this.anchors.set(id, mapped)
+      if (mapped !== anchor) {
+        this.anchors.set(id, mapped)
+        changed = true
+      }
     }
+    return changed
   }
 }

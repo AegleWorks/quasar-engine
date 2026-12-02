@@ -42,6 +42,23 @@ import type { TextChange } from '../Incremental/ChangeTracker'
 import { rememberBracketParagraph } from '../Incremental/BracketParagraph'
 import { rememberQuoteCloseRun } from '../Incremental/restartFrameEdit'
 
+interface CachedGreenFragment {
+  readonly green: GreenNode
+  readonly stackDepthAtEnd: number
+  readonly endAutoClosed: readonly string[] | null
+}
+
+/**
+ * Bounded LRU cache for repeated large BBCode fragment parses (e.g. pasting the
+ * same userpage multiple times). `GreenNode` trees are immutable, so reusing a
+ * parsed fragment is 100% sound when dialect, strictness, paragraph mode, and
+ * custom tag registry version all match.
+ */
+const PARSE_FRAGMENT_CACHE = new Map<string, CachedGreenFragment>()
+const PARSE_FRAGMENT_CACHE_MAX = 16
+const PARSE_FRAGMENT_MIN_CHARS = 1024
+const PARSE_FRAGMENT_MAX_CHARS = 512_000
+
 export interface BBCodeDocumentModelOptions extends DocumentModelOptions {
   /** Optional sidecar for the exact source this model is opening. */
   compiledPages?: BBCodePages
@@ -204,10 +221,41 @@ export class BBCodeDocumentModel extends DocumentModel {
         const literal = pages && this.pageTree(pages, source, options)
         if (literal) return literal
       }
-      // 1. Lex: BBCode text → tokens (with explicit newline tokens)
-      // A cursor, not an array: see `createBBCodeScanner`.
-      const tokens = createBBCodeScanner(source, { pairing: this._pairing })
+      // 1. Check fragment cache BEFORE allocating a lexer scanner.
       const resume = options?.frameResume
+      const checkpoints: RootParseCheckpoint[] | undefined =
+        options === undefined && this.recordCheckpoints && source.length >= 8192 ? [] : undefined
+      const canUseFragmentCache =
+        this._pairing === 'quasar' &&
+        !this._interner &&
+        !resume &&
+        !options?.depth &&
+        options?.checkpoint?.initialAutoClosed == null &&
+        checkpoints === undefined &&
+        !options?.checkpoint?.output?.rootCheckpoints &&
+        source.length >= PARSE_FRAGMENT_MIN_CHARS &&
+        source.length <= PARSE_FRAGMENT_MAX_CHARS
+      const cacheKey = canUseFragmentCache
+        ? `${this._dialect ?? ''}|${this._strictMode ? 1 : 0}|${options?.normalizeParagraphs !== false ? 1 : 0}|${this.tagRegistry.version}|${source}`
+        : null
+      if (cacheKey !== null) {
+        const hit = PARSE_FRAGMENT_CACHE.get(cacheKey)
+        if (hit !== undefined) {
+          PARSE_FRAGMENT_CACHE.delete(cacheKey)
+          PARSE_FRAGMENT_CACHE.set(cacheKey, hit)
+          if (options?.checkpoint?.output) {
+            options.checkpoint.output.stackDepthAtEnd = hit.stackDepthAtEnd
+            options.checkpoint.output.endAutoClosed = hit.endAutoClosed
+          }
+          return hit.green
+        }
+      }
+
+      // 2. Lex: BBCode text → tokens (with explicit newline tokens)
+      // A cursor, not an array: see `createBBCodeScanner`. Under `'quasar'`
+      // pairing the parser consumes one token at a time and never retains it,
+      // so `reuseToken: true` avoids allocating ~2M short-lived token objects.
+      const tokens = createBBCodeScanner(source, { pairing: this._pairing, reuseToken: this._pairing !== 'osu' })
       let unsafe = false
       const input = resume ? {
         next() {
@@ -226,11 +274,13 @@ export class BBCodeDocumentModel extends DocumentModel {
         this._extraTagsVersion = this.tagRegistry.version
       }
 
-      // 2. Parse: tokens → GreenNode (with proper empty_line handling)
-      const checkpoints: RootParseCheckpoint[] | undefined =
-        options === undefined && this.recordCheckpoints && source.length >= 8192 ? [] : undefined
+      // 3. Parse: tokens → GreenNode (with proper empty_line handling)
       const state: ParseOptions['parseStateOut'] = options?.checkpoint?.output ??
-        (checkpoints && { stackDepthAtEnd: 0, endAutoClosed: null, rootCheckpoints: checkpoints })
+        (checkpoints
+          ? { stackDepthAtEnd: 0, endAutoClosed: null, rootCheckpoints: checkpoints }
+          : cacheKey !== null
+            ? { stackDepthAtEnd: 0, endAutoClosed: null }
+            : undefined)
       const green = parseTokensToGreen(input, source, {
         strictMode: this._strictMode,
         dialect: this._dialect,
@@ -244,6 +294,18 @@ export class BBCodeDocumentModel extends DocumentModel {
         frameResume: resume,
         parseStateOut: state,
       })
+
+      if (cacheKey !== null && state) {
+        if (PARSE_FRAGMENT_CACHE.size >= PARSE_FRAGMENT_CACHE_MAX) {
+          const oldest = PARSE_FRAGMENT_CACHE.keys().next().value
+          if (oldest !== undefined) PARSE_FRAGMENT_CACHE.delete(oldest)
+        }
+        PARSE_FRAGMENT_CACHE.set(cacheKey, {
+          green,
+          stackDepthAtEnd: state.stackDepthAtEnd,
+          endAutoClosed: state.endAutoClosed,
+        })
+      }
 
       if (resume && unsafe) {
         resume.matched = false
@@ -309,7 +371,11 @@ export class BBCodeDocumentModel extends DocumentModel {
    */
   protected exportSource(root: RedNode): string {
     const exportTarget = this._dialect === 'lyne' ? 'lyne' : this._dialect === 'osu' ? 'osu' : 'miliastry'
-    return new BBCodeExporter(this.tagRegistry, exportTarget).export(root)
+    const reader = this.sourceReader
+    return new BBCodeExporter(this.tagRegistry, exportTarget).export(root, {
+      target: exportTarget,
+      source: typeof reader === 'string' ? reader : undefined,
+    })
   }
 }
 

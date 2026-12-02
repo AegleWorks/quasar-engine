@@ -33,7 +33,25 @@
  * added here is a grammar the editor has to explain to an author.
  */
 
-import { RedNode } from '../Syntax/RedNode'
+import { RedNode, isRedTreeMutated } from '../Syntax/RedNode'
+import {
+  GREEN_FLAG_HAS_ALIGN,
+  GREEN_FLAG_HAS_BOLD,
+  GREEN_FLAG_HAS_COLOR,
+  GREEN_FLAG_HAS_INLINE_CODE,
+  GREEN_FLAG_HAS_ITALIC,
+  GREEN_FLAG_HAS_LANDMARK,
+  GREEN_FLAG_HAS_NOTICE,
+  GREEN_FLAG_HAS_STRIKE,
+  GREEN_FLAG_HAS_SYMBOL,
+  GREEN_FLAG_HAS_UNDERLINE,
+  GREEN_FLAG_HAS_URL,
+  GREEN_FLAG_LINT_UNCLEAN,
+  type GreenNode,
+} from '../Syntax/GreenNode'
+import { isCountedBlockKind } from '../Syntax/blockKinds'
+import type { GreenSumNode } from '../Syntax/ChildSumTree'
+import { isParsedRoot } from '../Syntax/PlainBlocks'
 import { nodeAttrValue } from '../Syntax/nodeAttr'
 import { nodeKindToTag, tagToNodeKind } from '../BBCode/BBCodeToGreenNode'
 import type {
@@ -50,6 +68,10 @@ type NodePredicate = (node: RedNode) => boolean
 interface CompiledStep {
   readonly predicate: NodePredicate
   readonly combinator: QueryCombinator | 'root'
+  /** Required `GreenNode.syntaxFlags` bitmask (all bits must be present in subtree). */
+  readonly requiredFlags: number
+  /** Whether matching nodes are counted content blocks (`blockCount > 0`). */
+  readonly requiresBlock: boolean
 }
 
 export class QueryEngine {
@@ -73,12 +95,23 @@ export class QueryEngine {
     }
 
     const compiled = steps.map(compileStep)
-    let current = collectMatching(root, compiled[0].predicate)
+    const canPrune = isParsedRoot(root) && !isRedTreeMutated(root)
+    let current = collectMatching(
+      root,
+      compiled[0].predicate,
+      canPrune ? compiled[0].requiredFlags : 0,
+      canPrune && compiled[0].requiresBlock,
+    )
 
     for (let i = 1; i < compiled.length && current.length > 0; i++) {
       const step = compiled[i]
       const candidates = step.combinator === 'root'
-        ? collectMatching(root, step.predicate)
+        ? collectMatching(
+            root,
+            step.predicate,
+            canPrune ? step.requiredFlags : 0,
+            canPrune && step.requiresBlock,
+          )
         : follow(current, step.combinator, root).filter(step.predicate)
       current = candidates
     }
@@ -97,9 +130,64 @@ export class QueryEngine {
   }
 }
 
-/** Nodes matching one step, in document order, one traversal. */
-function collectMatching(root: RedNode, predicate: NodePredicate): RedNode[] {
+/** Nodes matching one step, in document order, one traversal with O(1) monoid pruning. */
+function collectMatching(
+  root: RedNode,
+  predicate: NodePredicate,
+  requiredFlags: number = 0,
+  requiresBlock: boolean = false,
+): RedNode[] {
   const out: RedNode[] = []
+  if (requiredFlags !== 0 || requiresBlock) {
+    const canSubtreeMatch = (flags: number, blocks: number): boolean =>
+      (!requiresBlock || blocks > 0) && (flags & requiredFlags) === requiredFlags
+
+    const walkPruned = (node: RedNode): void => {
+      const green: GreenNode = node.green
+      if (!canSubtreeMatch(green.syntaxFlags, green.blockCount)) return
+      if (predicate(node)) out.push(node)
+
+      const sumTree = green.sumTree
+      if (sumTree !== null) {
+        if (!canSubtreeMatch(sumTree.syntaxFlags, sumTree.blockCount)) return
+        const visitSum = (tree: GreenSumNode, baseIdx: number): void => {
+          if (!canSubtreeMatch(tree.syntaxFlags, tree.blockCount)) return
+          if ('items' in tree) {
+            const items = tree.items
+            for (let i = 0; i < items.length; i++) {
+              const item = items[i]
+              if (canSubtreeMatch(item.syntaxFlags, item.blockCount)) {
+                const child = node.childAt(baseIdx + i)
+                if (child !== undefined) walkPruned(child)
+              }
+            }
+            return
+          }
+          const kids = tree.children
+          let idx = baseIdx
+          for (let i = 0; i < kids.length; i++) {
+            const c = kids[i]
+            if (canSubtreeMatch(c.syntaxFlags, c.blockCount)) visitSum(c, idx)
+            idx += c.count
+          }
+        }
+        visitSum(sumTree, 0)
+        return
+      }
+
+      const gKids = green.children
+      for (let i = 0; i < gKids.length; i++) {
+        const g = gKids[i]
+        if (canSubtreeMatch(g.syntaxFlags, g.blockCount)) {
+          const child = node.childAt(i)
+          if (child !== undefined) walkPruned(child)
+        }
+      }
+    }
+    walkPruned(root)
+    return out
+  }
+
   const stack: RedNode[] = [root]
   while (stack.length > 0) {
     const node = stack.pop()!
@@ -114,7 +202,7 @@ function collectMatching(root: RedNode, predicate: NodePredicate): RedNode[] {
 function follow(
   from: readonly RedNode[],
   combinator: QueryCombinator,
-  root: RedNode,
+  _root: RedNode,
 ): readonly RedNode[] {
   // One source is the common case: its subtree/siblings are already in
   // document order, so no set and no whole-document filter are needed.
@@ -173,18 +261,91 @@ function follow(
     }
   }
 
-  // A set does not preserve document order across multiple sources; one
-  // traversal restores it and drops duplicates at the same time.
-  return reached.size === 0 ? [] : collectMatching(root, reached.has.bind(reached))
+  // Sort matched nodes into document pre-order without re-walking the entire tree.
+  if (reached.size === 0) return []
+  const depthOf = (n: RedNode): number => {
+    let d = 0
+    for (let p = n.parent; p !== null; p = p.parent) d++
+    return d
+  }
+  return Array.from(reached).sort((a, b) => {
+    const startDiff = a.range.start - b.range.start
+    if (startDiff !== 0) return startDiff
+    const widthDiff = b.green.width - a.green.width
+    if (widthDiff !== 0) return widthDiff
+    return depthOf(a) - depthOf(b)
+  })
 }
 
 // ─── Matching ──────────────────────────────────────────────────
 
+function pruningHintsForKind(kind: string): { flags: number; block: boolean } {
+  const block = isCountedBlockKind(kind) === 1
+  switch (kind) {
+    case 'heading':
+      return { flags: GREEN_FLAG_HAS_SYMBOL | GREEN_FLAG_HAS_LANDMARK, block }
+    case 'box':
+      return { flags: GREEN_FLAG_HAS_LANDMARK, block }
+    case 'boxw':
+    case 'spoilerbox':
+    case 'quote':
+    case 'imagemap':
+      return { flags: GREEN_FLAG_HAS_LANDMARK | GREEN_FLAG_LINT_UNCLEAN, block }
+    case 'notice':
+      return { flags: GREEN_FLAG_HAS_NOTICE | GREEN_FLAG_HAS_LANDMARK, block }
+    case 'color':
+      return { flags: GREEN_FLAG_HAS_COLOR, block }
+    case 'bold':
+      return { flags: GREEN_FLAG_HAS_BOLD, block }
+    case 'italic':
+      return { flags: GREEN_FLAG_HAS_ITALIC, block }
+    case 'underline':
+      return { flags: GREEN_FLAG_HAS_UNDERLINE, block }
+    case 'strikethrough':
+      return { flags: GREEN_FLAG_HAS_STRIKE, block }
+    case 'url':
+      return { flags: GREEN_FLAG_HAS_URL, block }
+    case 'inline_code':
+      return { flags: GREEN_FLAG_HAS_INLINE_CODE, block }
+    case 'center':
+    case 'left':
+    case 'right':
+      return { flags: GREEN_FLAG_HAS_ALIGN, block }
+    case 'text':
+    case 'spacing':
+    case 'empty_line':
+    case 'document':
+    case 'paragraph':
+    case 'spoiler':
+      return { flags: 0, block }
+    default:
+      // Any other tag kind sets GREEN_FLAG_LINT_UNCLEAN in GreenNode.
+      return { flags: GREEN_FLAG_LINT_UNCLEAN, block }
+  }
+}
+
 /** Compile a compound selector once, instead of re-dispatching per node. */
 function compileStep(step: QueryStep): CompiledStep {
   const predicates = step.selector.map(compileSelector)
+  let requiredFlags = 0
+  let requiresBlock = false
+  for (let i = 0; i < step.selector.length; i++) {
+    const sel = step.selector[i]
+    if (sel.type === 'kind') {
+      const hint = pruningHintsForKind(sel.kind)
+      requiredFlags |= hint.flags
+      if (hint.block) requiresBlock = true
+    } else if (sel.type === 'tag' && sel.tag !== '*') {
+      const mapped = tagToNodeKind(sel.tag)
+      const hint = pruningHintsForKind(mapped !== 'custom' ? mapped : sel.tag)
+      requiredFlags |= hint.flags
+      if (hint.block) requiresBlock = true
+    }
+  }
   return {
     combinator: step.combinator,
+    requiredFlags,
+    requiresBlock,
     predicate: predicates.length === 0
       ? () => true
       : node => {

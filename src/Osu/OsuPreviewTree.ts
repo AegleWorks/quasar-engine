@@ -17,6 +17,8 @@ import { greenToRedNode, greenToRedNodeReusing, extractGreenNodeMetadata, type B
 import { parseTokensToGreen } from '../BBCode/Parser'
 import { scanBBCode, type BBCodeToken } from '../Lexer/BBCodeLexer'
 import {
+  OSU_FAMILY,
+  TAG_TO_OPEN_CODE,
   applyOsuPairing,
   type OsuListCarrier,
   type OsuPairingState,
@@ -55,6 +57,304 @@ const SYNTAX_CHAR_RE = /[\[\]\r\n@\\<>]/
 /** Quick heuristic check for tags that require a global osu! pairing pass. */
 const GLOBAL_PAIRING_TAG_RE = /\[\/?(?:imagemap|code|box|boxw|spoilerbox|list|quote)\b/i
 const RISKY_LEAF_RE = /:\/\/|www\.|@|\[|\]/i
+
+const CLOSED_CHUNK_BLOCK_KINDS: ReadonlySet<string> = new Set([
+  'center', 'left', 'right', 'box', 'boxw', 'spoilerbox',
+  'notice', 'heading', 'quote', 'list', 'imagemap', 'divider',
+])
+
+const OSU_CHUNK_CACHE_MAX = 8
+const OSU_CHUNK_MIN_CHARS = 256
+const OSU_CHUNK_MAX_CHARS = 512_000
+
+interface CachedOsuChunk {
+  readonly isSelfContained: boolean
+  readonly children: readonly GreenNode[]
+  readonly firstChild: GreenNode | null
+  readonly lastChild: GreenNode | null
+  readonly autoClosedByEnd: ReadonlyMap<number, readonly string[]> | null
+  readonly autoClosedEvents: readonly number[] | null
+}
+
+const OSU_CHUNK_CACHE = new Map<string, CachedOsuChunk>()
+
+function isNameCharCode(c: number): boolean {
+  return (
+    (c >= 97 && c <= 122) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 48 && c <= 57) ||
+    c === 95 ||
+    c === 45 ||
+    c === 42
+  )
+}
+
+/**
+ * True when `source` cannot lex-bleed across chunk boundaries:
+ * - No unclosed `[url=` / `[email=` flat attribute scan
+ * - No unmatched `]`
+ * - Every unmatched `[` is inert (not followed by `/` or a valid tag name char)
+ */
+function hasCleanBracketsForChunk(source: string): boolean {
+  const len = source.length
+  let pos = source.indexOf('[url=')
+  while (pos !== -1) {
+    if (source.indexOf(']', pos + 5) === -1) return false
+    pos = source.indexOf('[url=', pos + 5)
+  }
+  pos = source.indexOf('[email=')
+  while (pos !== -1) {
+    if (source.indexOf(']', pos + 7) === -1) return false
+    pos = source.indexOf('[email=', pos + 7)
+  }
+  const openStack: number[] = []
+  for (let i = 0; i < len; i++) {
+    const c = source.charCodeAt(i)
+    if (c === 91 /* [ */) {
+      openStack.push(i)
+    } else if (c === 93 /* ] */) {
+      if (openStack.length === 0) return false
+      openStack.pop()
+    }
+  }
+  for (let k = 0; k < openStack.length; k++) {
+    const idx = openStack[k]
+    const next = idx + 1 < len ? source.charCodeAt(idx + 1) : -1
+    if (next === 47 /* / */ || isNameCharCode(next)) return false
+  }
+  return true
+}
+
+function isClosedChunkBlock(node: GreenNode): boolean {
+  return CLOSED_CHUNK_BLOCK_KINDS.has(node.kind) && node.leadingWidth > 0 && node.trailingWidth > 0
+}
+
+/**
+ * True when concatenating `left` followed by `right` at document root can never
+ * merge paragraphs, text runs, autolinks, or adjacent newline/spacing runs.
+ */
+function isSafeChunkSeam(left: GreenNode | null, right: GreenNode | null): boolean {
+  if (left === null || right === null) return true
+  if (isClosedChunkBlock(left)) {
+    return isClosedChunkBlock(right) || right.kind === 'spacing' || right.kind === 'newline'
+  }
+  if (isClosedChunkBlock(right)) {
+    return left.kind === 'spacing' || left.kind === 'newline'
+  }
+  return false
+}
+
+/**
+ * Verifies that a parsed document/chunk is 100% pairing-closed and nesting-closed
+ * under real osu! rules, so concatenating two such chunks at a safe block seam
+ * yields a bit-identical GreenNode tree to global osu! pairing.
+ */
+function isOsuPairingSelfContained(
+  rawTokens: readonly BBCodeToken[],
+  pairedTokens: readonly BBCodeToken[],
+  state: OsuPairingState,
+  green: GreenNode,
+  stackDepthAtEnd: number,
+  endAutoClosed: readonly string[] | null,
+  hasCode: boolean,
+): boolean {
+  if (hasCode || stackDepthAtEnd !== 0 || endAutoClosed !== null) {
+    return false
+  }
+  const kidCount = green.childCount
+  if (kidCount === 0) return false
+  for (let i = 0; i < kidCount; i++) {
+    if (green.childAt(i)?.kind === 'box_tail') {
+      return false
+    }
+  }
+
+  const imRanges = state.imagemapRanges
+  const imgRanges = state.imgRanges
+  let imPtr = 0
+  let imgPtr = 0
+  const inSealedLazy = new Uint8Array(64)
+
+  // Any `[` after an unsealed `[img]` blocks osu!'s `(?<url>[^[]+)[/img]` regex
+  // permanently, so only an unsealed `[img]` after the last `[` can leak out.
+  let lastTagTokenIdx = -1
+  for (let i = rawTokens.length - 1; i >= 0; i--) {
+    const k = rawTokens[i].kind
+    if (k === 'open' || k === 'close') {
+      lastTagTokenIdx = i
+      break
+    }
+  }
+
+  for (let i = 0; i < rawTokens.length; i++) {
+    while (imPtr + 1 < imRanges.length && i > imRanges[imPtr + 1]) imPtr += 2
+    if (imPtr + 1 < imRanges.length && i > imRanges[imPtr] && i < imRanges[imPtr + 1]) continue
+    while (imgPtr + 1 < imgRanges.length && i > imgRanges[imgPtr + 1]) imgPtr += 2
+    if (imgPtr + 1 < imgRanges.length && i > imgRanges[imgPtr] && i < imgRanges[imgPtr + 1]) continue
+
+    const raw = rawTokens[i]
+    if (raw.kind !== 'open' && raw.kind !== 'close') continue
+    const fam = OSU_FAMILY[raw.tag]
+    if (!fam) continue
+
+    const paired = pairedTokens[i]
+    if (fam.kind === 'rawBlock') return false
+    if (fam.kind === 'alwaysSeal' || fam.kind === 'neverSeal') continue
+
+    if (fam.kind === 'countLimited') {
+      if (raw.kind === 'open') {
+        if (state.caseOk[i] === 1 && fam.openerValid(raw.attrs) && paired.kind !== 'open') return false
+      } else {
+        if (state.caseOk[i] === 1 && paired.kind !== 'close') return false
+      }
+      continue
+    }
+
+    if (fam.kind === 'img') {
+      if (
+        raw.kind === 'open' &&
+        state.caseOk[i] === 1 &&
+        raw.attrs === '' &&
+        paired.kind !== 'open' &&
+        i >= lastTagTokenIdx
+      ) {
+        return false
+      }
+      continue
+    }
+
+    if (fam.kind === 'lazy') {
+      const oc = TAG_TO_OPEN_CODE[raw.tag]
+      if (oc === undefined) continue
+      if (raw.kind === 'open') {
+        if (paired.kind === 'open') {
+          inSealedLazy[oc] = 1
+        } else if (inSealedLazy[oc] === 0 && state.caseOk[i] === 1) {
+          // Dangling valid-case lazy opener outside any sealed pair could pair across a chunk seam.
+          return false
+        }
+      } else if (paired.kind === 'close') {
+        inSealedLazy[oc] = 0
+      }
+    }
+  }
+
+  return true
+}
+
+function peekCachedOsuChunk(text: string, dialect: BBCodeDialect | undefined): CachedOsuChunk | undefined {
+  return OSU_CHUNK_CACHE.get(`${dialect ?? ''}|${text}`)
+}
+
+function getOrParseOsuChunk(text: string, dialect: BBCodeDialect | undefined): CachedOsuChunk {
+  const key = `${dialect ?? ''}|${text}`
+  const hit = OSU_CHUNK_CACHE.get(key)
+  if (hit !== undefined) {
+    OSU_CHUNK_CACHE.delete(key)
+    OSU_CHUNK_CACHE.set(key, hit)
+    return hit
+  }
+
+  let entry: CachedOsuChunk
+  if (!hasCleanBracketsForChunk(text)) {
+    entry = { isSelfContained: false, children: [], firstChild: null, lastChild: null, autoClosedByEnd: null, autoClosedEvents: null }
+  } else {
+    const rawTokens = scanBBCode(text, { pairing: 'osu' })
+    const hasCode = hasCodeToken(rawTokens)
+    if (hasCode) {
+      entry = { isSelfContained: false, children: [], firstChild: null, lastChild: null, autoClosedByEnd: null, autoClosedEvents: null }
+    } else {
+      const titleEvents = new Map<number, OsuTitleEvent[]>()
+      const listCarriers = new Map<number, OsuListCarrier>()
+      const listHeadItems = new Map<number, OsuListCarrier>()
+      const pairingState: OsuPairingState = {
+        forced: new Uint8Array(0),
+        collapsed: new Uint8Array(0),
+        caseOk: new Uint8Array(0),
+        tagCodes: new Uint8Array(0),
+        chunkStarts: [0],
+        chunkMasks: [],
+        consumedCloseScratch: new Uint8Array(0),
+        imagemapRanges: [],
+        imgRanges: [],
+        hasTitleTags: false,
+      }
+      const pairedTokens = applyOsuPairing(rawTokens, text, {
+        titleEvents,
+        listCarriers,
+        listHeadItems,
+        stateOut: pairingState,
+      })
+      const autoClosedAtRootEnd = new Map<number, readonly string[]>()
+      const autoClosedActiveSpans: number[] = []
+      const parseStateOut: {
+        stackDepthAtEnd: number
+        endAutoClosed: readonly string[] | null
+        autoClosedAtRootEnd: Map<number, readonly string[]>
+        autoClosedActiveSpans: number[]
+      } = {
+        stackDepthAtEnd: 0,
+        endAutoClosed: null,
+        autoClosedAtRootEnd,
+        autoClosedActiveSpans,
+      }
+      const green = parseTokensToGreen(pairedTokens, text, {
+        dialect,
+        pairing: 'osu',
+        osuPrePaired: { titleEvents, listCarriers, listHeadItems },
+        parseStateOut,
+      })
+      const selfContained = isOsuPairingSelfContained(
+        rawTokens,
+        pairedTokens,
+        pairingState,
+        green,
+        parseStateOut.stackDepthAtEnd,
+        parseStateOut.endAutoClosed,
+        hasCode,
+      )
+      if (selfContained) {
+        const count = green.childCount
+        const kids = new Array<GreenNode>(count)
+        for (let i = 0; i < count; i++) kids[i] = green.childAt(i)!
+        entry = {
+          isSelfContained: true,
+          children: kids,
+          firstChild: kids[0] ?? null,
+          lastChild: kids[count - 1] ?? null,
+          autoClosedByEnd: autoClosedAtRootEnd.size > 0 ? autoClosedAtRootEnd : null,
+          autoClosedEvents: autoClosedActiveSpans.length > 0 ? autoClosedActiveSpans : null,
+        }
+      } else {
+        entry = { isSelfContained: false, children: [], firstChild: null, lastChild: null, autoClosedByEnd: null, autoClosedEvents: null }
+      }
+    }
+  }
+
+  if (OSU_CHUNK_CACHE.size >= OSU_CHUNK_CACHE_MAX) {
+    const oldest = OSU_CHUNK_CACHE.keys().next().value
+    if (oldest !== undefined) OSU_CHUNK_CACHE.delete(oldest)
+  }
+  OSU_CHUNK_CACHE.set(key, entry)
+  return entry
+}
+
+/**
+ * Returns the top-level child index `k` (`0 <= k <= rootGreen.childCount`) whose
+ * start offset equals `offset`, or `-1` if `offset` lies inside a child.
+ */
+function findTopLevelBoundaryIndex(rootGreen: GreenNode, offset: number): number {
+  const base = rootGreen.leadingWidth
+  const rel = offset - base
+  if (rel < 0 || rel > rootGreen.innerWidth) return -1
+  if (rel === 0) return 0
+  if (rel === rootGreen.innerWidth) return rootGreen.childCount
+  const hit = rootGreen.findChildAtRelOffset(rel)
+  if (hit.offset === rel) return hit.index
+  const child = rootGreen.childAt(hit.index)
+  if (child && hit.offset + child.width === rel) return hit.index + 1
+  return -1
+}
 
 /**
  * 4 KB SIMD-backed common prefix / suffix diff between two strings.
@@ -758,6 +1058,7 @@ export class OsuPreviewTree {
   /** Paged token + osu! pairing store kept synchronized across BOTH prose and structural edits. */
   private _tokenStore: OsuTokenStore | null = null
   private _hadSpecialOsuEvents = false
+  private _isSelfContained = false
   private _autoClosedByEnd: Map<number, readonly string[]> | null = null
   private _autoClosedEvents: number[] | null = null
   /** Staged fast-path splice from `canFastApplyChange`/`canFastUpdate`. */
@@ -863,7 +1164,117 @@ export class OsuPreviewTree {
       if (committed !== null) return committed
     }
 
+    const chunkRoot = this.trySpliceSelfContainedChunk(old, change, nextReader, t0)
+    if (chunkRoot !== null) return chunkRoot
+
     return this.updateStructural(nextReader, change, t0)
+  }
+
+  /**
+   * O(log B + K_chunk) insertion fast path for self-contained BBCode chunks
+   * (such as pasting a complete userpage repeatedly) at any top-level block
+   * boundary, reusing cached chunk greens when the same chunk is pasted again.
+   */
+  private trySpliceSelfContainedChunk(
+    old: RedNode,
+    change: TextChange,
+    nextReader: SourceReader,
+    t0: number,
+  ): RedNode | null {
+    if (
+      !this._isSelfContained ||
+      change.end !== change.start ||
+      change.text.length < OSU_CHUNK_MIN_CHARS ||
+      change.text.length > OSU_CHUNK_MAX_CHARS
+    ) {
+      return null
+    }
+    const k = findTopLevelBoundaryIndex(old.green, change.start)
+    if (k === -1) return null
+    if (
+      overlapsAutoClosedSpan(this._autoClosedEvents, change.start, change.start) ||
+      this._autoClosedByEnd?.has(change.start)
+    ) {
+      return null
+    }
+
+    const chunk = getOrParseOsuChunk(change.text, this._dialect)
+    if (!chunk.isSelfContained || chunk.children.length === 0) return null
+
+    const leftSibling = k > 0 ? old.green.childAt(k - 1) ?? null : null
+    const rightSibling = k < old.green.childCount ? old.green.childAt(k) ?? null : null
+    if (!isSafeChunkSeam(leftSibling, chunk.firstChild) || !isSafeChunkSeam(chunk.lastChild, rightSibling)) {
+      return null
+    }
+
+    const splicedGreen = withChildrenSpliced(old.green, k, k, chunk.children)
+    const blockSplice: BlockSplice = { from: k, oldTo: k, newTo: k + chunk.children.length }
+    recordExactGreenSplice(splicedGreen, old.green, blockSplice)
+    const t1 = performance.now()
+
+    const reuse = { adopted: 0 }
+    try {
+      const root = greenToRedNodeReusing(splicedGreen, old, 0, reuse, false, true)
+      markParsedRoot(root)
+      const insertLen = change.text.length
+      const changeRange: TextChangeRange = {
+        start: change.start,
+        end: change.start + insertLen,
+        endOld: change.start,
+      }
+      ;(root as RedNode & { __changeRange?: TextChangeRange | null }).__changeRange = changeRange
+      if (reuse.adopted > 0) recordBlockSplice(root, old.green, blockSplice)
+      const t2 = performance.now()
+
+      const prevByEnd = this._autoClosedByEnd
+      const chunkByEnd = chunk.autoClosedByEnd
+      let nextByEnd: Map<number, readonly string[]> | null = null
+      if ((prevByEnd && prevByEnd.size > 0) || (chunkByEnd && chunkByEnd.size > 0)) {
+        nextByEnd = new Map<number, readonly string[]>()
+        if (prevByEnd) {
+          for (const [endByte, snap] of prevByEnd) {
+            nextByEnd.set(endByte >= change.start ? endByte + insertLen : endByte, snap)
+          }
+        }
+        if (chunkByEnd) {
+          for (const [endByte, snap] of chunkByEnd) {
+            nextByEnd.set(change.start + endByte, snap)
+          }
+        }
+      }
+
+      const prevEvents = this._autoClosedEvents
+      const chunkEvents = chunk.autoClosedEvents
+      let nextEvents: number[] | null = null
+      if ((prevEvents && prevEvents.length > 0) || (chunkEvents && chunkEvents.length > 0)) {
+        nextEvents = []
+        if (prevEvents) {
+          for (let i = 0; i < prevEvents.length; i += 2) {
+            const s = prevEvents[i]
+            const e = prevEvents[i + 1]
+            if (e <= change.start) nextEvents.push(s, e)
+            else nextEvents.push(s + insertLen, e + insertLen)
+          }
+        }
+        if (chunkEvents) {
+          for (let i = 0; i < chunkEvents.length; i += 2) {
+            nextEvents.push(change.start + chunkEvents[i], change.start + chunkEvents[i + 1])
+          }
+        }
+      }
+
+      this._root = root
+      this._sourceReader = nextReader
+      this._tokenStore = null
+      this._isSelfContained = true
+      this._autoClosedByEnd = nextByEnd
+      this._autoClosedEvents = nextEvents
+      this.lastStats = { parseMs: t1 - t0, buildMs: t2 - t1, adopted: reuse.adopted, change: changeRange }
+      return root
+    } catch {
+      this.dispose()
+      return null
+    }
   }
 
   /**
@@ -902,6 +1313,30 @@ export class OsuPreviewTree {
    */
   canIncrementalApplyChange(change: TextChange, resultingSource?: SourceReader): boolean {
     if (this.canFastApplyChange(change, resultingSource)) return true
+    if (
+      this._root !== null &&
+      this._sourceReader !== null &&
+      this._isSelfContained &&
+      change.end === change.start &&
+      change.text.length >= OSU_CHUNK_MIN_CHARS &&
+      change.text.length <= OSU_CHUNK_MAX_CHARS
+    ) {
+      const k = findTopLevelBoundaryIndex(this._root.green, change.start)
+      if (
+        k !== -1 &&
+        !overlapsAutoClosedSpan(this._autoClosedEvents, change.start, change.start) &&
+        !this._autoClosedByEnd?.has(change.start)
+      ) {
+        const cached = peekCachedOsuChunk(change.text, this._dialect)
+        if (cached?.isSelfContained && cached.children.length > 0) {
+          const leftSibling = k > 0 ? this._root.green.childAt(k - 1) ?? null : null
+          const rightSibling = k < this._root.green.childCount ? this._root.green.childAt(k) ?? null : null
+          if (isSafeChunkSeam(leftSibling, cached.firstChild) && isSafeChunkSeam(cached.lastChild, rightSibling)) {
+            return true
+          }
+        }
+      }
+    }
     if (
       this._root === null ||
       this._sourceReader === null ||
@@ -1057,6 +1492,11 @@ export class OsuPreviewTree {
     let listCarriers: Map<number, OsuListCarrier> | undefined
     let listHeadItems: Map<number, OsuListCarrier> | undefined
     let changedTokSpan: [number, number] | null = null
+    let fullRawTokens: BBCodeToken[] | null = null
+    let fullPairedTokens: BBCodeToken[] | null = null
+    let fullPairingState: OsuPairingState | null = null
+    let fullHasCode = false
+    let fullFlatSource: string | null = null
 
     // 1. Paged incremental lex + local/paged osu pairing (ZERO 10 MB string flatten!).
     const pagedSplice =
@@ -1096,6 +1536,11 @@ export class OsuPreviewTree {
         listHeadItems,
         stateOut: pairingState,
       })
+      fullRawTokens = rawTokens
+      fullPairedTokens = pairedTokens
+      fullPairingState = pairingState
+      fullHasCode = hasCode
+      fullFlatSource = flatSource
       hasSpecialEvents = titleEvents.size > 0 || listCarriers.size > 0 || listHeadItems.size > 0
       nextStore = OsuTokenStore.fromFullPairing(rawTokens, pairedTokens, pairingState, hasCode)
       if (prevStore !== null && !this._hadSpecialOsuEvents && !hasSpecialEvents) {
@@ -1109,6 +1554,7 @@ export class OsuPreviewTree {
     let usedSubBlock = false
     let autoClosedByEnd: Map<number, readonly string[]> | null = null
     let autoClosedEvents: number[] | null = null
+    let nextIsSelfContained = false
 
     const inc =
       prev !== null &&
@@ -1157,6 +1603,47 @@ export class OsuPreviewTree {
       })
       autoClosedByEnd = autoClosedAtRootEnd
       autoClosedEvents = autoClosedActiveSpans
+      if (
+        fullRawTokens !== null &&
+        fullPairedTokens !== null &&
+        fullPairingState !== null &&
+        fullFlatSource !== null &&
+        hasCleanBracketsForChunk(fullFlatSource)
+      ) {
+        nextIsSelfContained = isOsuPairingSelfContained(
+          fullRawTokens,
+          fullPairedTokens,
+          fullPairingState,
+          green,
+          parseStateOut.stackDepthAtEnd,
+          parseStateOut.endAutoClosed,
+          fullHasCode,
+        )
+        if (
+          nextIsSelfContained &&
+          fullFlatSource.length >= OSU_CHUNK_MIN_CHARS &&
+          fullFlatSource.length <= OSU_CHUNK_MAX_CHARS
+        ) {
+          const cacheKey = `${this._dialect ?? ''}|${fullFlatSource}`
+          if (!OSU_CHUNK_CACHE.has(cacheKey)) {
+            const count = green.childCount
+            const kids = new Array<GreenNode>(count)
+            for (let i = 0; i < count; i++) kids[i] = green.childAt(i)!
+            if (OSU_CHUNK_CACHE.size >= OSU_CHUNK_CACHE_MAX) {
+              const oldest = OSU_CHUNK_CACHE.keys().next().value
+              if (oldest !== undefined) OSU_CHUNK_CACHE.delete(oldest)
+            }
+            OSU_CHUNK_CACHE.set(cacheKey, {
+              isSelfContained: true,
+              children: kids,
+              firstChild: kids[0] ?? null,
+              lastChild: kids[count - 1] ?? null,
+              autoClosedByEnd: autoClosedAtRootEnd.size > 0 ? autoClosedAtRootEnd : null,
+              autoClosedEvents: autoClosedActiveSpans.length > 0 ? autoClosedActiveSpans : null,
+            })
+          }
+        }
+      }
     }
     const t1 = performance.now()
 
@@ -1201,6 +1688,7 @@ export class OsuPreviewTree {
     this._sourceReader = nextReader
     this._tokenStore = nextStore
     this._hadSpecialOsuEvents = hasSpecialEvents
+    this._isSelfContained = nextIsSelfContained
     this._autoClosedByEnd = autoClosedByEnd
     this._autoClosedEvents = autoClosedEvents
     this.lastStats = { parseMs: t1 - t0, buildMs: t2 - t1, adopted: reuse.adopted, change }
@@ -1213,6 +1701,7 @@ export class OsuPreviewTree {
     this._sourceReader = null
     this._tokenStore = null
     this._hadSpecialOsuEvents = false
+    this._isSelfContained = false
     this._autoClosedByEnd = null
     this._autoClosedEvents = null
     this._stagedFast = null

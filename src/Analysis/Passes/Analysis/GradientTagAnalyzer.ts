@@ -45,7 +45,9 @@ import type { AnalyzerPass } from '../../Contracts/Pass'
 import type { PipelineContext } from '../../Contracts/PipelineContext'
 import type { Contribution } from '../../Contracts/Contribution'
 import { ContributionKind } from '../../Contracts/Contribution'
-import type { GreenNode } from '../../../Syntax/GreenNode'
+import { GREEN_FLAG_LINT_UNCLEAN, type GreenNode } from '../../../Syntax/GreenNode'
+import type { GreenSumNode } from '../../../Syntax/ChildSumTree'
+import type { SourceReader } from '../../../Source/EditedText'
 import { parseColorStops } from '../../../Utils/EffectMath'
 
 // ── Types ─────────────────────────────────────────────────────────
@@ -143,7 +145,7 @@ const GRADIENT_HEAD = /^\[gradient(?![a-z0-9_])/i
  */
 export function gradientTagContributionAt(
   node: GreenNode,
-  source: string,
+  source: SourceReader,
   start: number,
 ): Contribution | null {
   if (node.kind !== 'gradient') return null
@@ -197,16 +199,48 @@ export class GradientTagAnalyzer implements AnalyzerPass {
   // ── Private ─────────────────────────────────────────────────────
 
   private walk(node: GreenNode, sink: Contribution[], start: number): void {
+    // Every `gradient` node sets GREEN_FLAG_LINT_UNCLEAN; skip clean subtrees in O(1).
+    if ((node.syntaxFlags & GREEN_FLAG_LINT_UNCLEAN) === 0) return
     const contribution = gradientTagContributionAt(node, this.source, start)
     if (contribution !== null) sink.push(contribution)
+
+    const sum = node.sumTree
+    if (sum !== null) {
+      if ((sum.syntaxFlags & GREEN_FLAG_LINT_UNCLEAN) === 0) return
+      let offset = start + node.leadingWidth
+      const visitSum = (tree: GreenSumNode): void => {
+        if ((tree.syntaxFlags & GREEN_FLAG_LINT_UNCLEAN) === 0) {
+          offset += tree.width
+          return
+        }
+        if ('items' in tree) {
+          const items = tree.items
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i]
+            if ((item.syntaxFlags & GREEN_FLAG_LINT_UNCLEAN) !== 0) {
+              this.walk(item, sink, offset)
+            }
+            offset += item.width
+          }
+          return
+        }
+        const kids = tree.children
+        for (let i = 0; i < kids.length; i++) visitSum(kids[i])
+      }
+      visitSum(sum)
+      return
+    }
 
     const children = node.children as readonly GreenNode[]
     if (children.length === 0) return
 
     let offset = start + node.leadingWidth
     for (let i = 0; i < children.length; i++) {
-      this.walk(children[i], sink, offset)
-      offset += children[i].width
+      const child = children[i]
+      if ((child.syntaxFlags & GREEN_FLAG_LINT_UNCLEAN) !== 0) {
+        this.walk(child, sink, offset)
+      }
+      offset += child.width
     }
   }
 }
